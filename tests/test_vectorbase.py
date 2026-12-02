@@ -252,6 +252,88 @@ def test_fuzzy_lookup_embedding_reports_normalized_score_scale() -> None:
     assert [result.score for result in results] == [1.0, 0.5, 0.0]
 
 
+@pytest.mark.parametrize("max_hits", [0, -1])
+def test_fuzzy_lookup_nonpositive_max_hits_returns_all_matches(
+    max_hits: int,
+) -> None:
+    """All three VectorBase lookup paths treat max_hits <= 0 as no limit."""
+    vector_base = make_vector_base()
+    # Add 12 unit vectors with strictly decreasing dot products against [1, 0],
+    # exceeding the default max_hits=10 cap so unlimited vs default is distinct.
+    angles = np.linspace(0.0, np.pi, 12, dtype=np.float32)
+    for angle in angles:
+        vector_base.add_embedding(
+            None, np.array([np.cos(angle), np.sin(angle)], dtype=np.float32)
+        )
+    query = np.array([1.0, 0.0], dtype=np.float32)
+    all_ordinals = list(range(12))
+
+    # Default max_hits=None still caps at 10.
+    default_results = vector_base.fuzzy_lookup_embedding(query, min_score=0.0)
+    assert [r.item for r in default_results] == list(range(10))
+
+    # No-predicate, predicate, and subset paths all return every match.
+    no_pred = vector_base.fuzzy_lookup_embedding(
+        query, max_hits=max_hits, min_score=0.0
+    )
+    with_pred = vector_base.fuzzy_lookup_embedding(
+        query, max_hits=max_hits, min_score=0.0, predicate=lambda _i: True
+    )
+    in_subset = vector_base.fuzzy_lookup_embedding_in_subset(
+        query, all_ordinals, max_hits=max_hits, min_score=0.0
+    )
+
+    assert [r.item for r in no_pred] == all_ordinals
+    assert [r.item for r in with_pred] == all_ordinals
+    assert [r.item for r in in_subset] == all_ordinals
+
+    # Filtering by min_score and predicate/subset still applies with no limit.
+    evens = [i for i in all_ordinals if i % 2 == 0]
+    pred_evens = vector_base.fuzzy_lookup_embedding(
+        query, max_hits=max_hits, min_score=0.5, predicate=lambda i: i % 2 == 0
+    )
+    subset_evens = vector_base.fuzzy_lookup_embedding_in_subset(
+        query, evens, max_hits=max_hits, min_score=0.5
+    )
+    assert [r.item for r in pred_evens] == [0, 2, 4]
+    assert [r.item for r in subset_evens] == [0, 2, 4]
+
+    # Single-match negative max_hits must not raise in argpartition.
+    single_no_pred = vector_base.fuzzy_lookup_embedding(
+        query, max_hits=max_hits, min_score=0.99
+    )
+    single_pred = vector_base.fuzzy_lookup_embedding(
+        query, max_hits=max_hits, min_score=0.99, predicate=lambda _i: True
+    )
+    single_subset = vector_base.fuzzy_lookup_embedding_in_subset(
+        query, [0], max_hits=max_hits, min_score=0.99
+    )
+    assert [r.item for r in single_no_pred] == [0]
+    assert [r.item for r in single_pred] == [0]
+    assert [r.item for r in single_subset] == [0]
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_lookup_zero_max_hits_with_and_without_predicate() -> None:
+    """Async fuzzy_lookup forwards max_hits=0 consistently on both paths."""
+    vector_base = make_vector_base()
+    keys = [f"term_{i}" for i in range(12)]
+    await vector_base.add_keys(keys)
+
+    no_pred = await vector_base.fuzzy_lookup("term_0", max_hits=0, min_score=0.0)
+    with_pred = await vector_base.fuzzy_lookup(
+        "term_0", max_hits=0, min_score=0.0, predicate=lambda _i: True
+    )
+
+    assert len(no_pred) == 12
+    assert len(with_pred) == 12
+    assert no_pred[0].item == 0
+    assert with_pred[0].item == 0
+    assert {r.item for r in no_pred} == set(range(12))
+    assert {r.item for r in with_pred} == set(range(12))
+    assert [r.score for r in no_pred] == [r.score for r in with_pred]
+
+
 def test_add_embedding_size_mismatch(vector_base: VectorBase) -> None:
     """Adding an embedding of wrong size raises ValueError."""
     emb3 = np.array([0.1, 0.2, 0.3], dtype=np.float32)
