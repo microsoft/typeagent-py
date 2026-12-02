@@ -167,6 +167,10 @@ class VectorBase:
         min_score: float | None = None,
         predicate: Callable[[int], bool] | None = None,
     ) -> list[ScoredInt]:
+        """Return matching ordinals ordered by descending score.
+
+        ``max_hits=None`` defaults to 10; ``max_hits <= 0`` means no limit.
+        """
         if max_hits is None:
             max_hits = 10
         if min_score is None:
@@ -180,7 +184,7 @@ class VectorBase:
             if len(indices) == 0:
                 return []
             filtered_scores = scores[indices]
-            if len(indices) <= max_hits:
+            if max_hits <= 0 or len(indices) <= max_hits:
                 order = np.argsort(filtered_scores)[::-1]
             else:
                 top_k = np.argpartition(filtered_scores, -max_hits)[-max_hits:]
@@ -198,7 +202,9 @@ class VectorBase:
                 if predicate(int(i))
             ]
             scored_ordinals.sort(key=lambda x: x.score, reverse=True)
-            return scored_ordinals[:max_hits]
+            if max_hits > 0:
+                return scored_ordinals[:max_hits]
+            return scored_ordinals
 
     def fuzzy_lookup_embedding_in_subset(
         self,
@@ -207,6 +213,10 @@ class VectorBase:
         max_hits: int | None = None,
         min_score: float | None = None,
     ) -> list[ScoredInt]:
+        """Return matching ordinals from *ordinals_of_subset* by descending score.
+
+        ``max_hits=None`` defaults to 10; ``max_hits <= 0`` means no limit.
+        """
         if max_hits is None:
             max_hits = 10
         if min_score is None:
@@ -220,7 +230,7 @@ class VectorBase:
         if len(indices) == 0:
             return []
         filtered_scores = scores[indices]
-        if len(indices) <= max_hits:
+        if max_hits <= 0 or len(indices) <= max_hits:
             order = np.argsort(filtered_scores)[::-1]
         else:
             top_k = np.argpartition(filtered_scores, -max_hits)[-max_hits:]
