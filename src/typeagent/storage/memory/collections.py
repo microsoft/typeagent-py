@@ -3,6 +3,7 @@
 
 """Memory-based collection implementations."""
 
+import operator
 from typing import Iterable
 
 from ...aitools.embeddings import NormalizedEmbedding
@@ -46,9 +47,10 @@ class MemoryCollection[T, TOrdinal: int](ICollection[T, TOrdinal]):
     async def get_multiple(self, arg: list[TOrdinal]) -> list[T]:
         """Retrieve multiple items by their ordinals."""
         size = len(self.items)
-        if not all((0 <= i < size) for i in arg):
+        ids = [operator.index(i) for i in arg]
+        if not all((0 <= i < size) for i in ids):
             raise IndexError("One or more indices are out of bounds")
-        return [self.items[ordinal] for ordinal in arg]
+        return [self.items[ordinal] for ordinal in ids]
 
     @property
     def is_persistent(self) -> bool:
@@ -69,13 +71,17 @@ class MemorySemanticRefCollection(MemoryCollection[SemanticRef, SemanticRefOrdin
     async def get_metadata_multiple(
         self, ordinals: list[SemanticRefOrdinal]
     ) -> list[SemanticRefMetadata]:
+        size = len(self.items)
+        ids = [operator.index(o) for o in ordinals]
+        if not all((0 <= o < size) for o in ids):
+            raise IndexError("One or more SemanticRef indices are out of bounds")
         return [
             SemanticRefMetadata(
                 ordinal=o,
                 range=self.items[o].range,
                 knowledge_type=self.items[o].knowledge.knowledge_type,
             )
-            for o in ordinals
+            for o in ids
         ]
 
 
