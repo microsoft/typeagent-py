@@ -5,18 +5,28 @@
 
 import pytest
 
+import typechat
+
+from typeagent.knowpro.convsettings import SemanticRefIndexSettings
 from typeagent.knowpro.interfaces import Topic
-from typeagent.knowpro.knowledge_schema import Action, ConcreteEntity, Facet
+from typeagent.knowpro.knowledge_schema import (
+    Action,
+    ConcreteEntity,
+    Facet,
+    KnowledgeResponse,
+)
 from typeagent.storage.memory import MemorySemanticRefCollection
 from typeagent.storage.memory.semantic_ref_index import (
     add_action,
     add_entity,
     add_facet,
     add_term_to_index,
+    add_to_semantic_ref_index,
     add_topic,
+    TermToSemanticRefIndex,
 )
 
-from conftest import FakeTermIndex
+from conftest import FakeConversation, FakeMessage, FakeTermIndex
 
 
 def make_semrefs() -> MemorySemanticRefCollection:
@@ -199,3 +209,79 @@ async def test_add_action_none_entities_skipped() -> None:
     terms = await index.get_terms()
     assert "none" not in terms
     assert "go" in terms
+
+
+@pytest.mark.asyncio
+async def test_add_entity_records_facet_terms_in_terms_added() -> None:
+    semrefs = make_semrefs()
+    index = make_index()
+    entity = ConcreteEntity(
+        name="Book",
+        type=["item"],
+        facets=[Facet(name="genre", value="fiction")],
+    )
+    terms_added: set[str] = set()
+    await add_entity(
+        entity,
+        semrefs,
+        index,
+        message_ordinal=1,
+        chunk_ordinal=0,
+        terms_added=terms_added,
+    )
+    assert "genre" in terms_added
+    assert "fiction" in terms_added
+
+
+@pytest.mark.asyncio
+async def test_add_term_to_index_skips_empty_normalized_term_in_terms_added() -> None:
+    index = TermToSemanticRefIndex()
+    terms_added: set[str] = set()
+    await add_term_to_index(index, "   ", 0, terms_added)
+    assert terms_added == set()
+    assert await index.size() == 0
+
+
+@pytest.mark.asyncio
+async def test_add_to_semantic_ref_index_respects_start_ordinal() -> None:
+    extracted: list[str] = []
+
+    class _RecordingExtractor:
+        async def extract(self, message: str) -> typechat.Result[KnowledgeResponse]:
+            extracted.append(message)
+            return typechat.Success(
+                KnowledgeResponse(
+                    entities=[],
+                    actions=[],
+                    inverse_actions=[],
+                    topics=[f"topic:{message}"],
+                )
+            )
+
+    conv = FakeConversation(
+        messages=[
+            FakeMessage(["msg0"]),
+            FakeMessage(["msg1"]),
+            FakeMessage(["msg2a", "msg2b"]),
+            FakeMessage(["msg3"]),
+        ]
+    )
+    await conv.ensure_initialized()
+    settings = SemanticRefIndexSettings(
+        concurrency=2,
+        auto_extract_knowledge=True,
+        knowledge_extractor=_RecordingExtractor(),
+    )
+
+    await add_to_semantic_ref_index(conv, settings, message_ordinal_start_at=2)
+
+    assert extracted == ["msg2a", "msg2b", "msg3"]
+    assert conv.semantic_refs is not None
+    refs = await conv.semantic_refs.get_slice(0, await conv.semantic_refs.size())
+    assert [
+        (r.range.start.message_ordinal, r.range.start.chunk_ordinal) for r in refs
+    ] == [
+        (2, 0),
+        (2, 1),
+        (3, 0),
+    ]

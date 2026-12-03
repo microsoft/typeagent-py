@@ -137,7 +137,7 @@ async def add_term_to_index(
         terms_added: Optional set to track terms added to the index
     """
     term = await index.add_term(term, semantic_ref_ordinal)
-    if terms_added is not None:
+    if term and terms_added is not None:
         terms_added.add(term)
 
 
@@ -183,7 +183,9 @@ async def add_entity(
     # Add every facet name as a separate term
     if entity.facets:
         for facet in entity.facets:
-            await add_facet(facet, semantic_ref_ordinal, semantic_ref_index)
+            await add_facet(
+                facet, semantic_ref_ordinal, semantic_ref_index, terms_added
+            )
 
 
 async def add_facet(
@@ -829,7 +831,7 @@ async def add_to_semantic_ref_index[
     )
 
     text_locations: list[TextLocation] = []
-    message_ordinal = message_ordinal_start_at
+    message_ordinal = 0
     async for message in conversation.messages:
         if message_ordinal < message_ordinal_start_at:
             message_ordinal += 1
