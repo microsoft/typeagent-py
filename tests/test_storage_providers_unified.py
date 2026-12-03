@@ -760,3 +760,71 @@ async def test_collection_operations_comprehensive(
         await message_collection.get_multiple([0, 5])
     with pytest.raises(IndexError):
         await message_collection.get_multiple([-1, 1])
+
+
+@pytest.mark.asyncio
+async def test_collection_batch_lookups_numpy_ordinals_bounds_and_chunking(
+    storage_provider_type: tuple[IStorageProvider, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Ensure get_multiple and get_metadata_multiple handle numpy ordinals, bounds, and chunking."""
+    import numpy as np
+
+    from typeagent.storage.sqlite import collections as sqlite_collections
+
+    storage_provider, provider_type = storage_provider_type
+    messages = storage_provider.messages
+    semrefs = storage_provider.semantic_refs
+
+    test_messages = [DummyTestMessage([f"msg {i}"]) for i in range(4)]
+    await messages.extend(test_messages)
+
+    test_refs = [
+        SemanticRef(
+            semantic_ref_ordinal=i,
+            range=TextRange(TextLocation(i), TextLocation(i + 1)),
+            knowledge=Topic(text=f"topic-{i}"),
+        )
+        for i in range(4)
+    ]
+    await semrefs.extend(test_refs)
+
+    # NumPy integer ordinals (common from VectorBase / numpy indexing) must not break SQLite IN clauses.
+    np_ordinals = [np.int64(2), np.int64(0), np.int64(2)]
+    got_msgs = await messages.get_multiple(np_ordinals)  # type: ignore[arg-type]
+    assert [m.text_chunks for m in got_msgs] == [["msg 2"], ["msg 0"], ["msg 2"]]
+
+    got_refs = await semrefs.get_multiple(np_ordinals)  # type: ignore[arg-type]
+    assert [r.semantic_ref_ordinal for r in got_refs] == [2, 0, 2]
+
+    got_meta = await semrefs.get_metadata_multiple(np_ordinals)  # type: ignore[arg-type]
+    assert [m.ordinal for m in got_meta] == [2, 0, 2]
+    assert all(type(m.ordinal) is int for m in got_meta)
+
+    # Out-of-bounds and negative ordinals must raise IndexError in get_metadata_multiple on both backends.
+    with pytest.raises(IndexError):
+        await semrefs.get_metadata_multiple([0, 99])
+    with pytest.raises(IndexError):
+        await semrefs.get_metadata_multiple([-1])
+
+    # Large ordinal lists (> SQLITE_MAX_VARIABLE_NUMBER) must succeed without hitting SQL variable limits.
+    huge_ordinals = [0, 1, 2, 3] * 10_000
+    huge_meta = await semrefs.get_metadata_multiple(huge_ordinals)
+    assert len(huge_meta) == len(huge_ordinals)
+    assert [m.ordinal for m in huge_meta[:4]] == [0, 1, 2, 3]
+
+    # Multi-chunk distinct-ID queries must preserve requested order and duplicates.
+    if provider_type == "sqlite":
+        monkeypatch.setattr(sqlite_collections, "_SQLITE_IN_CHUNK_SIZE", 2)
+        chunked_msgs = await messages.get_multiple([3, 1, 0, 2, 1])
+        assert [m.text_chunks for m in chunked_msgs] == [
+            ["msg 3"],
+            ["msg 1"],
+            ["msg 0"],
+            ["msg 2"],
+            ["msg 1"],
+        ]
+        chunked_refs = await semrefs.get_multiple([3, 1, 0, 2, 1])
+        assert [r.semantic_ref_ordinal for r in chunked_refs] == [3, 1, 0, 2, 1]
+        chunked_meta = await semrefs.get_metadata_multiple([3, 1, 0, 2, 1])
+        assert [m.ordinal for m in chunked_meta] == [3, 1, 0, 2, 1]

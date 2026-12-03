@@ -4,6 +4,7 @@
 """SQLite-based collection implementations."""
 
 import json
+import operator
 import sqlite3
 import typing
 
@@ -21,6 +22,15 @@ from ...knowpro.interfaces import (
     TextRange,
 )
 from .schema import ShreddedMessage, ShreddedSemanticRef
+
+_SQLITE_IN_CHUNK_SIZE = 500
+
+
+def _normalize_ordinals(ordinals: list[int], size: int, label: str) -> list[int]:
+    ids = [operator.index(i) for i in ordinals]
+    if not all((0 <= i < size) for i in ids):
+        raise IndexError(f"One or more {label} indices are out of bounds")
+    return ids
 
 
 class SqliteMessageCollection[TMessage: IMessage](IMessageCollection[TMessage]):
@@ -114,15 +124,17 @@ class SqliteMessageCollection[TMessage: IMessage](IMessageCollection[TMessage]):
         )
 
     async def get_item(self, arg: int) -> TMessage:
-        if not isinstance(arg, int):
-            raise TypeError(f"Index must be an int, not {type(arg).__name__}")
+        try:
+            idx = operator.index(arg)
+        except TypeError as exc:
+            raise TypeError(f"Index must be an int, not {type(arg).__name__}") from exc
         cursor = self.db.cursor()
         cursor.execute(
             """
             SELECT chunks, chunk_uri, start_timestamp, tags, metadata, extra
             FROM Messages WHERE msg_id = ?
             """,
-            (arg,),
+            (idx,),
         )
         row = cursor.fetchone()
         if row:
@@ -145,24 +157,29 @@ class SqliteMessageCollection[TMessage: IMessage](IMessageCollection[TMessage]):
 
     async def get_multiple(self, arg: list[int]) -> list[TMessage]:
         size = await self.size()
-        if not all((0 <= i < size) for i in arg):
-            raise IndexError("One or more Message indices are out of bounds")
-        if len(arg) < 2:
-            return [await self.get_item(i) for i in arg]
+        ids = _normalize_ordinals(arg, size, "Message")
+        if not ids:
+            return []
+        if len(ids) == 1:
+            return [await self.get_item(ids[0])]
+        unique_ids = list(dict.fromkeys(ids))
         cursor = self.db.cursor()
-        cursor.execute(
-            f"""
-            SELECT msg_id, chunks, chunk_uri, start_timestamp, tags, metadata, extra
-            FROM Messages WHERE msg_id IN {tuple(arg)}
-            """,
-        )
-        rows = cursor.fetchall()
-        rowdict = {}
-        for row in rows:
-            msg_id, row = row[0], row[1:]
-            rowdict[msg_id] = row
-        assert set(rowdict) == set(arg)
-        return [self._deserialize_message_from_row(rowdict[i]) for i in arg]
+        rowdict: dict[int, ShreddedMessage] = {}
+        for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"""
+                SELECT msg_id, chunks, chunk_uri, start_timestamp, tags, metadata, extra
+                FROM Messages WHERE msg_id IN ({placeholders})
+                """,
+                chunk,
+            )
+            for row in cursor.fetchall():
+                msg_id, shredded = row[0], row[1:]
+                rowdict[msg_id] = shredded
+        assert set(rowdict) == set(unique_ids)
+        return [self._deserialize_message_from_row(rowdict[i]) for i in ids]
 
     async def append(self, item: TMessage) -> None:
         cursor = self.db.cursor()
@@ -316,15 +333,17 @@ class SqliteSemanticRefCollection(ISemanticRefCollection):
             yield self._deserialize_semantic_ref_from_row(row)
 
     async def get_item(self, arg: int) -> SemanticRef:
-        if not isinstance(arg, int):
-            raise TypeError(f"Index must be an int, not {type(arg).__name__}")
+        try:
+            idx = operator.index(arg)
+        except TypeError as exc:
+            raise TypeError(f"Index must be an int, not {type(arg).__name__}") from exc
         cursor = self.db.cursor()
         cursor.execute(
             """
             SELECT semref_id, range_json, knowledge_type, knowledge_json
             FROM SemanticRefs WHERE semref_id = ?
             """,
-            (arg,),
+            (idx,),
         )
         row = cursor.fetchone()
         if row:
@@ -348,38 +367,53 @@ class SqliteSemanticRefCollection(ISemanticRefCollection):
 
     async def get_multiple(self, arg: list[int]) -> list[SemanticRef]:
         size = await self.size()
-        if not all((0 <= i < size) for i in arg):
-            raise IndexError("One or more SemanticRef indices are out of bounds")
-        if len(arg) < 2:
-            return [await self.get_item(ordinal) for ordinal in arg]
+        ids = _normalize_ordinals(arg, size, "SemanticRef")
+        if not ids:
+            return []
+        if len(ids) == 1:
+            return [await self.get_item(ids[0])]
+        unique_ids = list(dict.fromkeys(ids))
         cursor = self.db.cursor()
-        cursor.execute(f"""
-            SELECT semref_id, range_json, knowledge_type, knowledge_json
-            FROM SemanticRefs WHERE semref_id IN {tuple(arg)}
-            """)
-        rows = cursor.fetchall()
-        rowdict = {row[0]: row for row in rows}
-        assert set(rowdict) == set(arg)
-        return [self._deserialize_semantic_ref_from_row(rowdict[ordl]) for ordl in arg]
+        rowdict: dict[int, ShreddedSemanticRef] = {}
+        for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"""
+                SELECT semref_id, range_json, knowledge_type, knowledge_json
+                FROM SemanticRefs WHERE semref_id IN ({placeholders})
+                """,
+                chunk,
+            )
+            for row in cursor.fetchall():
+                rowdict[row[0]] = row
+        assert set(rowdict) == set(unique_ids)
+        return [self._deserialize_semantic_ref_from_row(rowdict[ordl]) for ordl in ids]
 
     async def get_metadata_multiple(
         self, ordinals: list[int]
     ) -> list[SemanticRefMetadata]:
         if not ordinals:
             return []
+        size = await self.size()
+        ids = _normalize_ordinals(ordinals, size, "SemanticRef")
+        unique_ids = list(dict.fromkeys(ids))
         cursor = self.db.cursor()
-        placeholders = ",".join("?" * len(ordinals))
-        cursor.execute(
-            f"""
-            SELECT semref_id, range_json, knowledge_type
-            FROM SemanticRefs WHERE semref_id IN ({placeholders})
-            """,
-            ordinals,
-        )
-        rows = cursor.fetchall()
-        rowdict = {r[0]: r for r in rows}
+        rowdict: dict[int, tuple[int, str, typing.Any]] = {}
+        for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ids[offset : offset + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"""
+                SELECT semref_id, range_json, knowledge_type
+                FROM SemanticRefs WHERE semref_id IN ({placeholders})
+                """,
+                chunk,
+            )
+            for r in cursor.fetchall():
+                rowdict[r[0]] = r
         result = []
-        for o in ordinals:
+        for o in ids:
             row = rowdict[o]
             range_data = json.loads(row[1])
             start = range_data["start"]
