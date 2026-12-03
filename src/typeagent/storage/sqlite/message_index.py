@@ -25,6 +25,10 @@ from ...knowpro.text_location_index import ScoredTextLocation
 from ...storage.memory.message_index import IMessageTextEmbeddingIndex
 from .schema import deserialize_embedding, serialize_embedding
 
+# Chunk IN (...) queries to stay within SQLite's SQLITE_MAX_VARIABLE_NUMBER
+# (999 on older builds, 32766 on 3.32.0+).
+_SQLITE_IN_CHUNK_SIZE = 500
+
 
 class SqliteMessageTextIndex(IMessageTextEmbeddingIndex):
     """SQLite-backed message text index with embedding support."""
@@ -222,40 +226,49 @@ class SqliteMessageTextIndex(IMessageTextEmbeddingIndex):
 
         # Fetch the rows corresponding to fuzzy_results
         cursor = self.db.cursor()
-        index_positions = [scored_int.item for scored_int in fuzzy_results]
-        placeholders = ",".join("?" * len(index_positions))
-        cursor.execute(
-            f"""
-            SELECT msg_id, chunk_ordinal, index_position
-            FROM MessageTextIndex
-            WHERE index_position IN ({placeholders})
-            ORDER BY index_position
-            """,
-            index_positions,
+        index_positions = list(
+            dict.fromkeys(scored_int.item for scored_int in fuzzy_results)
         )
-        rows = cursor.fetchall()
+        position_to_location: dict[int, tuple[int, int]] = {}
+        for i in range(0, len(index_positions), _SQLITE_IN_CHUNK_SIZE):
+            chunk = index_positions[i : i + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"""
+                SELECT msg_id, chunk_ordinal, index_position
+                FROM MessageTextIndex
+                WHERE index_position IN ({placeholders})
+                """,
+                chunk,
+            )
+            for msg_id, chunk_ordinal, index_position in cursor.fetchall():
+                position_to_location[index_position] = (msg_id, chunk_ordinal)
 
-        # Create a mapping from index_position to (msg_id, chunk_ordinal)
-        position_to_location = {
-            index_position: (msg_id, chunk_ordinal)
-            for msg_id, chunk_ordinal, index_position in rows
-        }
+        return self._build_scored_locations(
+            fuzzy_results, position_to_location, predicate
+        )
 
-        # Build scored locations, applying predicate filter if provided
-        scored_locations = []
+    def _build_scored_locations(
+        self,
+        fuzzy_results: list[ScoredInt],
+        position_to_location: dict[int, tuple[int, int]],
+        predicate: typing.Callable[[MessageOrdinal], bool] | None = None,
+    ) -> list[ScoredTextLocation]:
+        """Map scored VectorBase positions to ScoredTextLocation objects."""
+        scored_locations: list[ScoredTextLocation] = []
         for scored_int in fuzzy_results:
-            if scored_int.item in position_to_location:
-                msg_id, chunk_ordinal = position_to_location[scored_int.item]
-
-                # Apply predicate filter if provided
-                if predicate is None or predicate(msg_id):
-                    text_location = TextLocation(
-                        message_ordinal=msg_id,
-                        chunk_ordinal=chunk_ordinal,
-                    )
-                    scored_locations.append(
-                        ScoredTextLocation(text_location, scored_int.score)
-                    )
+            location = position_to_location.get(scored_int.item)
+            if location is None:
+                continue
+            msg_id, chunk_ordinal = location
+            if predicate is None or predicate(msg_id):
+                text_location = TextLocation(
+                    message_ordinal=msg_id,
+                    chunk_ordinal=chunk_ordinal,
+                )
+                scored_locations.append(
+                    ScoredTextLocation(text_location, scored_int.score)
+                )
 
         return scored_locations
 
@@ -295,8 +308,18 @@ class SqliteMessageTextIndex(IMessageTextEmbeddingIndex):
         threshold_score: float | None = None,
     ) -> list[ScoredMessageOrdinal]:
         """Look up messages by text content."""
-        scored_locations = await self.lookup_text(message_text, None, threshold_score)
-        return self._scored_locations_to_message_ordinals(scored_locations, max_matches)
+        if max_matches is None:
+            max_matches = self.settings.embedding_index_settings.max_matches
+        if threshold_score is None:
+            threshold_score = self.settings.embedding_index_settings.min_score
+        if len(self._vectorbase) == 0:
+            return []
+        embedding = await self.generate_embedding(message_text)
+        return await self.lookup_by_embedding(
+            embedding,
+            max_matches=max_matches,
+            threshold_score=threshold_score,
+        )
 
     async def lookup_messages_in_subset(
         self,
@@ -306,20 +329,19 @@ class SqliteMessageTextIndex(IMessageTextEmbeddingIndex):
         threshold_score: float | None = None,
     ) -> list[ScoredMessageOrdinal]:
         """Look up messages in a subset of ordinals."""
-        # Get all matches first
-        all_matches = await self.lookup_messages(message_text, None, threshold_score)
-
-        # Filter to only include the specified ordinals
-        ordinals_set = set(ordinals_to_search)
-        filtered_matches = [
-            match for match in all_matches if match.message_ordinal in ordinals_set
-        ]
-
-        # Apply max_matches limit
-        if max_matches is not None:
-            filtered_matches = filtered_matches[:max_matches]
-
-        return filtered_matches
+        if max_matches is None:
+            max_matches = self.settings.embedding_index_settings.max_matches
+        if threshold_score is None:
+            threshold_score = self.settings.embedding_index_settings.min_score
+        if not ordinals_to_search or len(self._vectorbase) == 0:
+            return []
+        embedding = await self.generate_embedding(message_text)
+        return await self.lookup_in_subset_by_embedding(
+            embedding,
+            ordinals_to_search,
+            max_matches=max_matches,
+            threshold_score=threshold_score,
+        )
 
     async def generate_embedding(self, text: str) -> NormalizedEmbedding:
         """Generate an embedding for the given text."""
@@ -333,8 +355,17 @@ class SqliteMessageTextIndex(IMessageTextEmbeddingIndex):
         predicate: typing.Callable[[MessageOrdinal], bool] | None = None,
     ) -> list[ScoredMessageOrdinal]:
         """Look up messages by embedding using optimized VectorBase similarity search."""
+        vector_count = len(self._vectorbase)
+        if vector_count == 0:
+            return []
+        # Search all indexed chunks above threshold before predicate filtering
+        # and collapsing multi-chunk hits to one best score per message; passing
+        # max_matches (or None, which VectorBase caps at 10) here would drop
+        # valid matches before filtering or grouping.
         fuzzy_results = self._vectorbase.fuzzy_lookup_embedding(
-            text_embedding, max_hits=max_matches, min_score=threshold_score
+            text_embedding,
+            max_hits=vector_count,
+            min_score=threshold_score,
         )
         scored_locations = self._vectorbase_lookup_to_scored_locations(
             fuzzy_results, predicate
@@ -349,13 +380,40 @@ class SqliteMessageTextIndex(IMessageTextEmbeddingIndex):
         threshold_score: float | None = None,
     ) -> list[ScoredMessageOrdinal]:
         """Look up messages in a subset by embedding."""
-        ordinals_set = set(ordinals_to_search)
-        return await self.lookup_by_embedding(
+        if not ordinals_to_search or len(self._vectorbase) == 0:
+            return []
+
+        unique_ordinals = list(dict.fromkeys(ordinals_to_search))
+        cursor = self.db.cursor()
+        position_to_location: dict[int, tuple[int, int]] = {}
+        for i in range(0, len(unique_ordinals), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ordinals[i : i + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            cursor.execute(
+                f"""
+                SELECT msg_id, chunk_ordinal, index_position
+                FROM MessageTextIndex
+                WHERE msg_id IN ({placeholders}) AND index_position IS NOT NULL
+                """,
+                chunk,
+            )
+            for msg_id, chunk_ordinal, index_position in cursor.fetchall():
+                position_to_location[index_position] = (msg_id, chunk_ordinal)
+
+        if not position_to_location:
+            return []
+
+        subset_positions = list(position_to_location)
+        fuzzy_results = self._vectorbase.fuzzy_lookup_embedding_in_subset(
             text_embedding,
-            max_matches,
-            threshold_score,
-            predicate=lambda ordinal: ordinal in ordinals_set,
+            subset_positions,
+            max_hits=len(subset_positions),
+            min_score=threshold_score,
         )
+        scored_locations = self._build_scored_locations(
+            fuzzy_results, position_to_location
+        )
+        return self._scored_locations_to_message_ordinals(scored_locations, max_matches)
 
     async def is_empty(self) -> bool:
         """Check if the index is empty."""

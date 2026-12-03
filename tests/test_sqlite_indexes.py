@@ -9,15 +9,17 @@ import sqlite3
 import tempfile
 from typing import Generator
 
+import numpy as np
 import pytest
 
-from typeagent.aitools.embeddings import IEmbeddingModel
+from typeagent.aitools.embeddings import IEmbeddingModel, NormalizedEmbedding
 from typeagent.aitools.vectorbase import TextEmbeddingIndexSettings
 from typeagent.knowpro import interfaces
 from typeagent.knowpro.convsettings import MessageTextIndexSettings
 from typeagent.knowpro.interfaces import (
     DateRange,
     Datetime,
+    IMessage,
     SemanticRef,
     Term,
     TextLocation,
@@ -34,6 +36,8 @@ from typeagent.storage.sqlite.related_terms_index import (
 from typeagent.storage.sqlite.schema import init_db_schema
 from typeagent.storage.sqlite.semantic_ref_index import SqliteTermToSemanticRefIndex
 from typeagent.storage.sqlite.timestamp_index import SqliteTimestampToTextRangeIndex
+
+from conftest import FakeMessage
 
 
 @pytest.fixture
@@ -846,10 +850,6 @@ class TestSqliteIndexesEdgeCases:
         assert results == []
 
         # Create some mock messages for testing
-        from typeagent.knowpro.interfaces import IMessage
-
-        from conftest import FakeMessage
-
         messages: list[IMessage] = [
             FakeMessage(text_chunks=["First test message", "Second chunk"]),
             FakeMessage(text_chunks=["Another message"]),
@@ -1108,3 +1108,178 @@ class TestSqliteMessageTextIndexInMemoryState:
         )
         with pytest.raises(ValueError, match="not contiguous"):
             index.reload_from_db()
+
+
+class TestSqliteMessageTextIndexLookup:
+    """Subset, predicate, multi-chunk, and large-batch lookups on SqliteMessageTextIndex."""
+
+    @staticmethod
+    def _make_index(
+        sqlite_db: sqlite3.Connection, embedding_settings: TextEmbeddingIndexSettings
+    ) -> SqliteMessageTextIndex:
+        settings = MessageTextIndexSettings(
+            TextEmbeddingIndexSettings(embedding_settings.embedding_model)
+        )
+        return SqliteMessageTextIndex(sqlite_db, settings)
+
+    @staticmethod
+    def _orthogonal_unit_vector(base: NormalizedEmbedding) -> NormalizedEmbedding:
+        candidate = np.zeros_like(base, dtype=np.float32)
+        candidate[int(np.argmin(np.abs(base)))] = 1.0
+        orth = candidate - float(np.dot(candidate, base)) * base
+        return (orth / np.linalg.norm(orth)).astype(np.float32)
+
+    @pytest.mark.asyncio
+    async def test_lookup_in_subset_by_embedding_ignores_higher_scoring_outside_messages(
+        self,
+        sqlite_db: sqlite3.Connection,
+        embedding_settings: TextEmbeddingIndexSettings,
+    ) -> None:
+        index = self._make_index(sqlite_db, embedding_settings)
+        query = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        score_90 = np.array([0.8, 0.6, 0.0], dtype=np.float32)
+        score_80 = np.array([0.6, 0.8, 0.0], dtype=np.float32)
+
+        messages: list[IMessage] = [FakeMessage([f"msg {i}"]) for i in range(12)]
+        embeddings = [query] * 10 + [score_80, score_90]
+        await index.add_messages_starting_at_with_embeddings(0, messages, embeddings)
+
+        matches = await index.lookup_in_subset_by_embedding(
+            query, [10, 11], max_matches=2, threshold_score=0.5
+        )
+        assert [m.message_ordinal for m in matches] == [11, 10]
+        assert matches[0].score == pytest.approx(0.9, abs=1e-5)
+        assert matches[1].score == pytest.approx(0.8, abs=1e-5)
+
+        # Duplicate and absent ordinals are handled cleanly.
+        top_one = await index.lookup_in_subset_by_embedding(
+            query, [10, 11, 10, 999], max_matches=1, threshold_score=0.5
+        )
+        assert [m.message_ordinal for m in top_one] == [11]
+        assert await index.lookup_in_subset_by_embedding(query, [], max_matches=2) == []
+
+    @pytest.mark.asyncio
+    async def test_lookup_messages_in_subset_ignores_higher_scoring_outside_messages(
+        self,
+        sqlite_db: sqlite3.Connection,
+        embedding_settings: TextEmbeddingIndexSettings,
+    ) -> None:
+        index = self._make_index(sqlite_db, embedding_settings)
+        e_query = await index.generate_embedding("alpha")
+        e_orth = self._orthogonal_unit_vector(e_query)
+        score_90 = (0.8 * e_query + 0.6 * e_orth).astype(np.float32)
+        score_80 = (0.6 * e_query + 0.8 * e_orth).astype(np.float32)
+
+        messages: list[IMessage] = [FakeMessage([f"msg {i}"]) for i in range(12)]
+        embeddings = [e_query] * 10 + [score_80, score_90]
+        await index.add_messages_starting_at_with_embeddings(0, messages, embeddings)
+
+        matches = await index.lookup_messages_in_subset(
+            "alpha", [10, 11], max_matches=2, threshold_score=0.5
+        )
+        assert [m.message_ordinal for m in matches] == [11, 10]
+
+    @pytest.mark.asyncio
+    async def test_lookup_by_embedding_predicate_not_starved_by_global_top_k(
+        self,
+        sqlite_db: sqlite3.Connection,
+        embedding_settings: TextEmbeddingIndexSettings,
+    ) -> None:
+        index = self._make_index(sqlite_db, embedding_settings)
+        query = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        score_90 = np.array([0.8, 0.6, 0.0], dtype=np.float32)
+        score_80 = np.array([0.6, 0.8, 0.0], dtype=np.float32)
+
+        messages: list[IMessage] = [FakeMessage([f"msg {i}"]) for i in range(12)]
+        embeddings = [query] * 10 + [score_80, score_90]
+        await index.add_messages_starting_at_with_embeddings(0, messages, embeddings)
+
+        matches = await index.lookup_by_embedding(
+            query,
+            max_matches=1,
+            threshold_score=0.5,
+            predicate=lambda msg_id: msg_id >= 10,
+        )
+        assert [m.message_ordinal for m in matches] == [11]
+
+    @pytest.mark.asyncio
+    async def test_lookup_groups_multi_chunk_messages_before_applying_max_matches(
+        self,
+        sqlite_db: sqlite3.Connection,
+        embedding_settings: TextEmbeddingIndexSettings,
+    ) -> None:
+        index = self._make_index(sqlite_db, embedding_settings)
+        e_query = await index.generate_embedding("alpha")
+        e_orth = self._orthogonal_unit_vector(e_query)
+        score_90 = (0.8 * e_query + 0.6 * e_orth).astype(np.float32)
+        score_80 = (0.6 * e_query + 0.8 * e_orth).astype(np.float32)
+
+        messages: list[IMessage] = [
+            FakeMessage([f"chunk {c}" for c in range(10)]),
+            FakeMessage(["second"]),
+            FakeMessage(["third"]),
+        ]
+        embeddings = [e_query] * 10 + [score_90, score_80]
+        await index.add_messages_starting_at_with_embeddings(0, messages, embeddings)
+
+        by_emb = await index.lookup_by_embedding(
+            e_query, max_matches=2, threshold_score=0.5
+        )
+        assert [m.message_ordinal for m in by_emb] == [0, 1]
+
+        in_subset = await index.lookup_in_subset_by_embedding(
+            e_query, [0, 1, 2], max_matches=2, threshold_score=0.5
+        )
+        assert [m.message_ordinal for m in in_subset] == [0, 1]
+
+        by_text = await index.lookup_messages(
+            "alpha", max_matches=2, threshold_score=0.5
+        )
+        assert [m.message_ordinal for m in by_text] == [0, 1]
+
+    @pytest.mark.asyncio
+    async def test_lookup_messages_not_silently_capped_at_ten(
+        self,
+        sqlite_db: sqlite3.Connection,
+        embedding_settings: TextEmbeddingIndexSettings,
+    ) -> None:
+        index = self._make_index(sqlite_db, embedding_settings)
+        e_query = await index.generate_embedding("alpha")
+        messages: list[IMessage] = [FakeMessage([f"msg {i}"]) for i in range(15)]
+        await index.add_messages_starting_at_with_embeddings(
+            0, messages, [e_query] * 15
+        )
+
+        capped = await index.lookup_messages(
+            "alpha", max_matches=15, threshold_score=0.5
+        )
+        assert len(capped) == 15
+
+        uncapped = await index.lookup_messages(
+            "alpha", max_matches=None, threshold_score=0.5
+        )
+        assert len(uncapped) == 15
+
+    @pytest.mark.asyncio
+    async def test_lookup_handles_large_batches_across_sqlite_in_chunks(
+        self,
+        sqlite_db: sqlite3.Connection,
+        embedding_settings: TextEmbeddingIndexSettings,
+    ) -> None:
+        index = self._make_index(sqlite_db, embedding_settings)
+        query = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        count = 600
+        messages: list[IMessage] = [FakeMessage([f"msg {i}"]) for i in range(count)]
+        await index.add_messages_starting_at_with_embeddings(
+            0, messages, [query] * count
+        )
+
+        all_matches = await index.lookup_by_embedding(
+            query, max_matches=count, threshold_score=0.5
+        )
+        assert len(all_matches) == count
+
+        subset_matches = await index.lookup_in_subset_by_embedding(
+            query, list(range(count)), max_matches=count, threshold_score=0.5
+        )
+        assert len(subset_matches) == count
