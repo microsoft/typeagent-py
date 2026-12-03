@@ -433,3 +433,80 @@ def test_dedupe_related_terms_weight() -> None:
 
     # st2 should have empty related_terms (java removed as it's a search term)
     assert st2.related_terms == [] or st2.related_terms is None
+
+
+@pytest.mark.asyncio
+async def test_add_related_term_empty_list_does_not_create_empty_entry(
+    related_terms_index: ITermToRelatedTermsIndex,
+) -> None:
+    aliases = related_terms_index.aliases
+    await aliases.add_related_term("python", [])
+    assert await aliases.size() == 0
+    assert await aliases.is_empty() is True
+    assert await aliases.lookup_term("python") is None
+
+
+@pytest.mark.asyncio
+async def test_related_terms_index_deserialize_clears_omitted_sections(
+    related_terms_index: ITermToRelatedTermsIndex,
+    embedding_model: IEmbeddingModel,
+) -> None:
+    await related_terms_index.aliases.add_related_term("car", Term(text="auto"))
+    fuzzy_index = related_terms_index.fuzzy_index
+    assert fuzzy_index is not None
+    await fuzzy_index.add_terms(["person", "alice"])
+
+    # Deserializing empty payload must clear both aliases and fuzzy terms
+    # across both memory and SQLite implementations.
+    await related_terms_index.deserialize({})
+    assert await related_terms_index.aliases.size() == 0
+    assert await related_terms_index.aliases.lookup_term("car") is None
+    assert await fuzzy_index.size() == 0
+
+
+@pytest.mark.asyncio
+async def test_related_terms_index_deserialize_malformed_aliases_preserves_existing(
+    related_terms_index: ITermToRelatedTermsIndex,
+) -> None:
+    await related_terms_index.aliases.add_related_term("keep", Term(text="kept"))
+    fuzzy_index = related_terms_index.fuzzy_index
+    assert fuzzy_index is not None
+    await fuzzy_index.add_terms(["person"])
+
+    malformed = {
+        "aliasData": {
+            "relatedTerms": [{"termText": "car", "relatedTerms": [{"weight": 1}]}]
+        }
+    }
+    with pytest.raises(KeyError):
+        await related_terms_index.deserialize(malformed)  # type: ignore[arg-type]
+
+    kept = await related_terms_index.aliases.lookup_term("keep")
+    assert kept is not None
+    assert [t.text for t in kept] == ["kept"]
+    assert await fuzzy_index.size() == 1
+
+
+@pytest.mark.asyncio
+async def test_term_embedding_index_deserialize_handles_missing_and_mismatched_embeddings(
+    embedding_model: IEmbeddingModel,
+) -> None:
+    settings = TextEmbeddingIndexSettings(embedding_model)
+    index = TermEmbeddingIndex(settings)
+
+    # Missing embeddings must not populate _texts out of sync with _vectorbase.
+    index.deserialize(TextEmbeddingIndexData(textItems=["a", "a"], embeddings=None))
+    assert await index.size() == 0
+    assert index.serialize()["textItems"] == []
+
+    # More embeddings than texts must not leave orphan vectors that crash lookup.
+    embeddings = await embedding_model.get_embeddings(["person", "alice", "bob"])
+    source_texts = ["person", "alice"]
+    index.deserialize(
+        TextEmbeddingIndexData(textItems=source_texts, embeddings=embeddings)
+    )
+    source_texts.append("mutated_by_caller")
+    assert await index.size() == 2
+    assert index.serialize()["textItems"] == ["person", "alice"]
+    hits = await index.lookup_term("bob", max_hits=10)
+    assert sorted(t.text for t in hits) == ["alice", "person"]

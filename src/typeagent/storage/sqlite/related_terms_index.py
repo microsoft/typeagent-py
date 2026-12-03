@@ -379,12 +379,10 @@ class SqliteRelatedTermsIndex(ITermToRelatedTermsIndex):
 
     async def deserialize(self, data: TermsToRelatedTermsIndexData) -> None:
         """Deserialize related terms index data."""
-        # Deserialize alias data
-        alias_data = data.get("aliasData")
-        if alias_data is not None:
-            await self._aliases.deserialize(alias_data)
+        await self._aliases.deserialize(data.get("aliasData"))
 
-        # Deserialize fuzzy index data
         text_embedding_data = data.get("textEmbeddingData")
         if text_embedding_data is not None:
             await self._fuzzy_index.deserialize(text_embedding_data)
+        else:
+            await self._fuzzy_index.clear()
