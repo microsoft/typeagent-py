@@ -45,6 +45,8 @@ class TermToRelatedTermsMap(ITermToRelatedTerms):
     ) -> None:
         if not isinstance(related_terms, list):
             related_terms = [related_terms]
+        if not related_terms:
+            return
         terms: dict[str, Term] = self.map.setdefault(normalize_term(text), {})
         for related in related_terms:
             # Store a copy so the caller's Term can't alias the index.
@@ -145,12 +147,8 @@ class RelatedTermsIndex(ITermToRelatedTermsIndex):
         )
 
     async def deserialize(self, data: TermsToRelatedTermsIndexData) -> None:
-        await self._alias_map.clear()
-        self._term_index.clear()
         await self._alias_map.deserialize(data.get("aliasData"))
-        text_embedding_data = data.get("textEmbeddingData")
-        if text_embedding_data is not None:
-            self._term_index.deserialize(text_embedding_data)
+        self._term_index.deserialize(data.get("textEmbeddingData"))
 
 
 async def resolve_related_terms(
@@ -293,18 +291,20 @@ class TermEmbeddingIndex(ITermEmbeddingIndex):
     def deserialize(self, data: TextEmbeddingIndexData | None) -> None:
         self.clear()
         if data is not None:
-            texts = data.get("textItems", [])
+            texts = data.get("textItems") or []
             embeddings = data.get("embeddings")
+            if not texts or embeddings is None or len(embeddings) == 0:
+                return
             # Keep the first occurrence of each term; data saved by older
             # versions may repeat terms.
-            first_positions = {}
-            for i, text in enumerate(texts):
+            first_positions: dict[str, int] = {}
+            for i, text in enumerate(texts[: len(embeddings)]):
                 first_positions.setdefault(text, i)
-            if len(first_positions) < len(texts) and embeddings is not None:
-                texts = list(first_positions)
+            kept_texts = list(first_positions)
+            if len(first_positions) != len(embeddings):
                 embeddings = embeddings[list(first_positions.values())]
-            self._texts = texts
-            self._text_set = set(texts)
+            self._texts = kept_texts
+            self._text_set = set(kept_texts)
             self._vectorbase.deserialize(embeddings)
 
     async def size(self) -> int:
