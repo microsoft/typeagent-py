@@ -1,10 +1,18 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import sqlite3
+
 import pytest
 
 from typeagent.knowpro.collections import TextRangeCollection, TextRangesInScope
-from typeagent.knowpro.interfaces import SemanticRef, Tag, TextLocation, TextRange
+from typeagent.knowpro.interfaces import (
+    ScoredSemanticRefOrdinal,
+    SemanticRef,
+    Tag,
+    TextLocation,
+    TextRange,
+)
 from typeagent.knowpro.knowledge_schema import Action, ConcreteEntity, Facet
 from typeagent.storage.memory import MemorySemanticRefCollection
 from typeagent.storage.memory.property_index import (
@@ -20,6 +28,9 @@ from typeagent.storage.memory.property_index import (
     PropertyNames,
     split_property_term_text,
 )
+from typeagent.storage.sqlite.collections import SqliteSemanticRefCollection
+from typeagent.storage.sqlite.property_index import SqlitePropertyIndex
+from typeagent.storage.sqlite.schema import init_db_schema
 
 from conftest import FakeConversation
 
@@ -334,3 +345,140 @@ async def test_property_index_lookup_property_edge_cases(property_index: Propert
     assert result is not None
     assert len(result) == 1
     assert result[0].semantic_ref_ordinal == 0
+
+
+@pytest.mark.asyncio
+async def test_property_index_get_values_deduplicates_and_matches_sqlite(
+    property_index: PropertyIndex,
+):
+    """get_values() returns distinct sorted values matching SqlitePropertyIndex."""
+    db = sqlite3.connect(":memory:")
+    try:
+        init_db_schema(db)
+        sqlite_index = SqlitePropertyIndex(db)
+        entries = [
+            ("name", "Bob", 0),
+            ("subject", "bob", 1),
+            ("name", "Alice", 2),
+        ]
+        for prop_name, val, ordinal in entries:
+            await property_index.add_property(prop_name, val, ordinal)
+            await sqlite_index.add_property(prop_name, val, ordinal)
+
+        assert await property_index.get_values() == ["alice", "bob"]
+        assert await sqlite_index.get_values() == ["alice", "bob"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_property_index_lookup_returns_defensive_copy(
+    property_index: PropertyIndex,
+):
+    """Mutating the list returned by lookup_property() must not corrupt the index."""
+    await property_index.add_property("name", "Alice", 0)
+    result = await property_index.lookup_property("name", "Alice")
+    assert result is not None
+    result.clear()
+    result.append(ScoredSemanticRefOrdinal(99, 0.1))
+
+    fresh = await property_index.lookup_property("name", "Alice")
+    assert fresh == [ScoredSemanticRefOrdinal(0, 1.0)]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_property_index_lookup_preserves_insertion_order(
+    property_index: PropertyIndex,
+):
+    """Both PropertyIndex and SqlitePropertyIndex preserve insertion order."""
+    db = sqlite3.connect(":memory:")
+    try:
+        init_db_schema(db)
+        sqlite_index = SqlitePropertyIndex(db)
+        ordinals = [
+            ScoredSemanticRefOrdinal(5, 0.5),
+            ScoredSemanticRefOrdinal(2, 0.9),
+            ScoredSemanticRefOrdinal(8, 0.7),
+        ]
+        for ref in ordinals:
+            await property_index.add_property("name", "Alice", ref)
+            await sqlite_index.add_property("name", "Alice", ref)
+
+        assert await property_index.lookup_property("name", "Alice") == ordinals
+        assert await sqlite_index.lookup_property("name", "Alice") == ordinals
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_build_property_index_is_idempotent_and_clears_stale_entries(
+    needs_auth: None,
+):
+    """Rebuilding the property index clears prior entries instead of duplicating them."""
+    entity = ConcreteEntity(name="Entity1", type=["type1"])
+    sem_ref = SemanticRef(
+        semantic_ref_ordinal=0,
+        knowledge=entity,
+        range=TextRange(start=TextLocation(0), end=TextLocation(1)),
+    )
+    conversation = FakeConversation(semantic_refs=[sem_ref], has_secondary_indexes=True)
+    await conversation.ensure_initialized()
+
+    await build_property_index(conversation)
+    await build_property_index(conversation)
+
+    assert conversation.secondary_indexes is not None
+    prop_index = conversation.secondary_indexes.property_to_semantic_ref_index
+    assert prop_index is not None
+    refs = await prop_index.lookup_property("name", "Entity1")
+    assert refs == [ScoredSemanticRefOrdinal(0, 1.0)]
+
+    # Rebuilding after semantic_refs are emptied removes stale property entries.
+    conversation.semantic_refs = MemorySemanticRefCollection([])
+    await build_property_index(conversation)
+    assert await prop_index.size() == 0
+    assert await prop_index.lookup_property("name", "Entity1") is None
+
+
+@pytest.mark.asyncio
+async def test_add_to_property_index_start_ordinal_bounds(needs_auth: None):
+    """start_at_ordinal >= size is a no-op (even on SQLite) and negative raises IndexError."""
+    entity = ConcreteEntity(name="Entity1", type=["type1"])
+    sem_ref = SemanticRef(
+        semantic_ref_ordinal=0,
+        knowledge=entity,
+        range=TextRange(start=TextLocation(0), end=TextLocation(1)),
+    )
+    db = sqlite3.connect(":memory:")
+    try:
+        init_db_schema(db)
+        sqlite_refs = SqliteSemanticRefCollection(db)
+        await sqlite_refs.append(sem_ref)
+        sqlite_prop_index = SqlitePropertyIndex(db)
+
+        conversation = FakeConversation(has_secondary_indexes=True)
+        await conversation.ensure_initialized()
+        conversation.semantic_refs = sqlite_refs
+        assert conversation.secondary_indexes is not None
+        conversation.secondary_indexes.property_to_semantic_ref_index = (
+            sqlite_prop_index
+        )
+
+        await build_property_index(conversation)
+        # start_at_ordinal beyond collection size must be a safe no-op.
+        await add_to_property_index(conversation, 5)
+        assert await sqlite_prop_index.lookup_property("name", "Entity1") == [
+            ScoredSemanticRefOrdinal(0, 1.0)
+        ]
+
+        # Negative start_at_ordinal must raise IndexError consistently.
+        mem_conversation = FakeConversation(
+            semantic_refs=[sem_ref], has_secondary_indexes=True
+        )
+        await mem_conversation.ensure_initialized()
+        with pytest.raises(IndexError):
+            await add_to_property_index(mem_conversation, -1)
+        with pytest.raises(IndexError):
+            await add_to_property_index(conversation, -1)
+    finally:
+        db.close()
