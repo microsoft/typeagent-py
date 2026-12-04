@@ -32,6 +32,24 @@ def webvtt_timestamp_to_seconds(timestamp: str) -> float:
         return float(timestamp)
 
 
+# Speaker patterns for text-based fallback detection.
+# Pattern 1: "SPEAKER: text" or "Speaker Name: text" (single-line name, not a URL).
+_SPEAKER_COLON_PATTERN = re.compile(
+    r"^([A-Z][A-Za-z0-9'.-]*(?:[ \t]+(?:[A-Z][A-Za-z0-9'.-]*|[0-9]+|van|von|de|del|la|da|di)){0,4}):(?!//)\s*(.*)$",
+    re.DOTALL,
+)
+# Pattern 2: "[Speaker] text" or "(Speaker) text" (matching delimiters only).
+_SPEAKER_BRACKET_PATTERN = re.compile(
+    r"^(?:\[([^\]\n]+)\]|\(([^)\n]+)\))\s*(.*)$",
+    re.DOTALL,
+)
+# Pattern 3: "- Speaker: text" (single-line name, not a URL).
+_SPEAKER_DASH_PATTERN = re.compile(
+    r"^-[ \t]*([^:\n]+?):(?!//)\s*(.*)$",
+    re.DOTALL,
+)
+
+
 def extract_speaker_from_text(text: str) -> tuple[str | None, str]:
     """
     Extract speaker name from text if present.
@@ -46,25 +64,29 @@ def extract_speaker_from_text(text: str) -> tuple[str | None, str]:
     text = text.strip()
 
     # Pattern 1: "SPEAKER:" or "Speaker Name:"
-    speaker_colon_match = re.match(r"^([A-Z][A-Z\s]*?):\s*(.*)$", text)
+    speaker_colon_match = _SPEAKER_COLON_PATTERN.match(text)
     if speaker_colon_match:
         speaker = speaker_colon_match.group(1).strip()
         remaining = speaker_colon_match.group(2).strip()
-        return speaker, remaining
+        if speaker:
+            return speaker, remaining
 
     # Pattern 2: "[Speaker]" or "(Speaker)"
-    bracket_match = re.match(r"^[\[\(]([^)\]]+)[\]\)]\s*(.*)$", text)
+    bracket_match = _SPEAKER_BRACKET_PATTERN.match(text)
     if bracket_match:
-        speaker = bracket_match.group(1).strip()
-        remaining = bracket_match.group(2).strip()
-        return speaker, remaining
+        raw_speaker = bracket_match.group(1) or bracket_match.group(2)
+        speaker = raw_speaker.strip()
+        remaining = bracket_match.group(3).strip()
+        if speaker:
+            return speaker, remaining
 
     # Pattern 3: "- Speaker:"
-    dash_match = re.match(r"^-\s*([^:]+):\s*(.*)$", text)
+    dash_match = _SPEAKER_DASH_PATTERN.match(text)
     if dash_match:
         speaker = dash_match.group(1).strip()
         remaining = dash_match.group(2).strip()
-        return speaker, remaining
+        if speaker:
+            return speaker, remaining
 
     # No speaker pattern found
     return None, text
@@ -74,6 +96,7 @@ def extract_speaker_from_text(text: str) -> tuple[str | None, str]:
 # Class names exclude "." and the speaker starts with a non-space, so each
 # input splits only one way (no exponential backtracking on a failed match).
 _VOICE_TAG_PATTERN = re.compile(r"<v(?:\.[^\s>.]+)*\s+([^\s>][^>]*)>", re.IGNORECASE)
+_VOICE_CLOSE_PATTERN = re.compile(r"</v\s*>", re.IGNORECASE)
 # Any other cue markup: </v>, <i>, <b>, <c.class>, <00:00:01.500>, ...
 _CUE_TAG_PATTERN = re.compile(r"<[^<>]*>")
 
@@ -94,9 +117,10 @@ def parse_voice_tags(raw_text: str) -> list[tuple[str | None, str]]:
     - <v.class Speaker>Text
 
     Multiple voice tags can exist in a single caption, and this function extracts all of them.
-    Each segment runs until the next voice tag; other cue markup inside it (such as
-    <i>, <b>, <c.class> or timestamp tags) is removed but its text is kept. Text
-    before the first voice tag becomes a segment with no speaker.
+    Each segment runs until a closing </v> tag or the next voice tag; text after </v>
+    before the next voice tag becomes an unattributed segment with speaker=None. Other
+    cue markup inside it (such as <i>, <b>, <c.class> or timestamp tags) is removed while
+    keeping its text. Text before the first voice tag becomes a segment with no speaker.
 
     Args:
         raw_text: Raw caption text that may contain <v> tags
@@ -117,9 +141,18 @@ def parse_voice_tags(raw_text: str) -> list[tuple[str | None, str]]:
         results.append((None, leading_text))
     for i, match in enumerate(matches):
         segment_end = matches[i + 1].start() if i + 1 < len(matches) else None
-        text = _strip_cue_tags(raw_text[match.end() : segment_end])
-        if text:  # Only add non-empty text
-            results.append((match.group(1).strip(), text))
+        segment = raw_text[match.end() : segment_end]
+        close_match = _VOICE_CLOSE_PATTERN.search(segment)
+        if close_match is not None:
+            voice_text = _strip_cue_tags(segment[: close_match.start()])
+            trailing_text = _strip_cue_tags(segment[close_match.end() :])
+        else:
+            voice_text = _strip_cue_tags(segment)
+            trailing_text = ""
+        if voice_text:  # Only add non-empty text
+            results.append((match.group(1).strip(), voice_text))
+        if trailing_text:
+            results.append((None, trailing_text))
 
     return results if results else [(None, _strip_cue_tags(raw_text))]
 
@@ -334,14 +367,12 @@ def get_transcript_duration(vtt_file_path: str) -> float:
     if not vtt:
         return 0.0
 
-    # Find the last caption with content
-    last_caption = None
-    for caption in reversed(vtt):
-        if caption.text.strip():
-            last_caption = caption
-            break
-
-    if last_caption:
-        return webvtt_timestamp_to_seconds(last_caption.end)
-    else:
-        return 0.0
+    # Find the latest end timestamp across non-empty cues (handles overlapping cues).
+    return max(
+        (
+            webvtt_timestamp_to_seconds(caption.end)
+            for caption in vtt
+            if caption.text.strip()
+        ),
+        default=0.0,
+    )

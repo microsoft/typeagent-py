@@ -617,3 +617,75 @@ async def test_build_speaker_aliases_single_name_no_alias() -> None:
     # Single-name speaker — no alias entry expected.
     result = await aliases.lookup_term("alice")
     assert not result
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_speaker", "expected_remaining"),
+    [
+        ("Speaker Name: Hello there", "Speaker Name", "Hello there"),
+        ("Alice: Hi!", "Alice", "Hi!"),
+        ("Dr. Smith: Please sit down", "Dr. Smith", "Please sit down"),
+        ("Guido van Rossum: Welcome", "Guido van Rossum", "Welcome"),
+        ("Speaker 1: First turn", "Speaker 1", "First turn"),
+        ("ALICE: Line one\nLine two", "ALICE", "Line one\nLine two"),
+        ("[Alice] Line one\nLine two", "Alice", "Line one\nLine two"),
+        ("- Mary: Line one\nLine two", "Mary", "Line one\nLine two"),
+        # Mismatched brackets, empty speakers, prose colons, and URLs must not match.
+        ("[John) mismatched bracket", None, "[John) mismatched bracket"),
+        ("(John] mismatched bracket", None, "(John] mismatched bracket"),
+        ("[   ] empty bracket speaker", None, "[   ] empty bracket speaker"),
+        ("-   : empty dash speaker", None, "-   : empty dash speaker"),
+        ("- bullet item\nNote: later line", None, "- bullet item\nNote: later line"),
+        ("HTTP://example.com/path", None, "HTTP://example.com/path"),
+        ("http://example.com/path", None, "http://example.com/path"),
+        (
+            "Note that this failed: retry later",
+            None,
+            "Note that this failed: retry later",
+        ),
+    ],
+)
+def test_extract_speaker_from_text_mixed_case_multiline_and_guards(
+    raw_text: str, expected_speaker: str | None, expected_remaining: str
+) -> None:
+    speaker, remaining = extract_speaker_from_text(raw_text)
+    assert speaker == expected_speaker
+    assert remaining == expected_remaining
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected"),
+    [
+        (
+            "<v Alice>Hello</v> (applause)",
+            [("Alice", "Hello"), (None, "(applause)")],
+        ),
+        (
+            "<v Alice>Hi</v> narrator <v Bob>Hey</v>",
+            [("Alice", "Hi"), (None, "narrator"), ("Bob", "Hey")],
+        ),
+        (
+            "<v Alice></v> only trailing",
+            [(None, "only trailing")],
+        ),
+    ],
+)
+def test_parse_voice_tags_respects_closing_v_tag(
+    raw_text: str, expected: list[tuple[str | None, str]]
+) -> None:
+    assert parse_voice_tags(raw_text) == expected
+
+
+def test_get_transcript_duration_uses_max_end_for_overlapping_cues(
+    tmp_path: os.PathLike[str],
+) -> None:
+    vtt_path = os.path.join(str(tmp_path), "overlap.vtt")
+    with open(vtt_path, "w") as f:
+        f.write(
+            "WEBVTT\n\n"
+            "00:00:01.000 --> 00:00:15.000\n"
+            "<v Alice>Long narration</v>\n\n"
+            "00:00:05.000 --> 00:00:08.500\n"
+            "<v Bob>Short interjection</v>\n"
+        )
+    assert get_transcript_duration(vtt_path) == pytest.approx(15.0)
