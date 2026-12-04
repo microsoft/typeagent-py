@@ -105,7 +105,7 @@ class SqlitePropertyIndex(IPropertyToSemanticRefIndex):
 
         cursor = self.db.cursor()
         cursor.execute(
-            "SELECT semref_id, score FROM PropertyIndex WHERE prop_name = ? AND value_str = ?",
+            "SELECT semref_id, score FROM PropertyIndex WHERE prop_name = ? AND value_str = ? ORDER BY rowid",
             (property_name, value),
         )
 

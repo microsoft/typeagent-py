@@ -108,6 +108,10 @@ async def add_action_properties_to_index(
 
 
 async def build_property_index(conversation: IConversation) -> None:
+    if (
+        csi := conversation.secondary_indexes
+    ) and csi.property_to_semantic_ref_index is not None:
+        await csi.property_to_semantic_ref_index.clear()
     await add_to_property_index(conversation, 0)
 
 
@@ -173,18 +177,20 @@ async def add_to_property_index(
     start_at_ordinal: SemanticRefOrdinal,
 ) -> None:
     """Add semantic references from a conversation to the property index starting at a specific ordinal."""
+    if start_at_ordinal < 0:
+        raise IndexError(
+            f"start_at_ordinal must be non-negative, got {start_at_ordinal}"
+        )
     if (
         csi := conversation.secondary_indexes
     ) and conversation.semantic_refs is not None:
-        # Check if semantic_refs collection is not empty
-        if await conversation.semantic_refs.size() == 0:
+        semantic_refs = conversation.semantic_refs
+        size = await semantic_refs.size()
+        if size == 0 or start_at_ordinal >= size:
             return
 
         if (property_index := csi.property_to_semantic_ref_index) is None:
             property_index = csi.property_to_semantic_ref_index = PropertyIndex()
-
-        semantic_refs = conversation.semantic_refs
-        size = await semantic_refs.size()
 
         collected: list[tuple[str, str, SemanticRefOrdinal]] = []
         for semantic_ref_ordinal, semantic_ref in enumerate(
@@ -229,11 +235,7 @@ class PropertyIndex(IPropertyToSemanticRefIndex):
         return len(self._map)
 
     async def get_values(self) -> list[str]:
-        terms: list[str] = []
-        for key in self._map.keys():
-            nv = split_property_term_text(key)
-            terms.append(nv[1])
-        return terms
+        return sorted({split_property_term_text(key)[1] for key in self._map})
 
     async def add_property(
         self,
@@ -269,7 +271,8 @@ class PropertyIndex(IPropertyToSemanticRefIndex):
         property_name: str,
         value: str,
     ) -> list[ScoredSemanticRefOrdinal] | None:
-        return self._map.get(self._make_term_text(property_name, value))
+        refs = self._map.get(self._make_term_text(property_name, value))
+        return list(refs) if refs is not None else None
 
     async def remove_property(self, prop_name: str, semref_id: int) -> None:
         """Remove all properties for a specific property name and semantic ref."""
