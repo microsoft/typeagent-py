@@ -111,6 +111,12 @@ def to_conversation_file_data[TMessageData](
     embeddings_list: list[NormalizedEmbeddings] = []
     embedding_size = 0
 
+    json_data = ConversationJsonData(
+        **conversation_data,
+        fileHeader=file_header,
+        embeddingFileHeader=embedding_file_header,
+    )
+
     related_terms_index_data = conversation_data.get("relatedTermsIndexData")
     if related_terms_index_data is not None:
         text_embedding_data = related_terms_index_data.get("textEmbeddingData")
@@ -118,7 +124,11 @@ def to_conversation_file_data[TMessageData](
             embeddings = text_embedding_data.get("embeddings")
             if embeddings is not None:
                 embeddings_list.append(embeddings)
-                text_embedding_data["embeddings"] = None
+                text_embedding_copy = text_embedding_data.copy()
+                text_embedding_copy["embeddings"] = None
+                related_terms_copy = related_terms_index_data.copy()
+                related_terms_copy["textEmbeddingData"] = text_embedding_copy
+                json_data["relatedTermsIndexData"] = related_terms_copy
                 embedding_file_header["relatedCount"] = len(embeddings)
                 if embedding_size == 0 and embeddings.ndim == 2:
                     embedding_size = embeddings.shape[1]
@@ -130,7 +140,11 @@ def to_conversation_file_data[TMessageData](
             embeddings = text_embedding_data.get("embeddings")
             if embeddings is not None:
                 embeddings_list.append(embeddings)
-                text_embedding_data["embeddings"] = None
+                text_embedding_copy = text_embedding_data.copy()
+                text_embedding_copy["embeddings"] = None
+                message_index_copy = message_index_data.copy()
+                message_index_copy["indexData"] = text_embedding_copy
+                json_data["messageIndexData"] = message_index_copy
                 embedding_file_header["messageCount"] = len(embeddings)
                 if embedding_size == 0 and embeddings.ndim == 2:
                     embedding_size = embeddings.shape[1]
@@ -141,11 +155,6 @@ def to_conversation_file_data[TMessageData](
         )
 
     binary_data = ConversationBinaryData(embeddingsList=embeddings_list)
-    json_data = ConversationJsonData(
-        **conversation_data,
-        fileHeader=file_header,
-        embeddingFileHeader=embedding_file_header,
-    )
     file_data = ConversationFileData(
         jsonData=json_data,
         binaryData=binary_data,
@@ -199,26 +208,37 @@ def from_conversation_file_data(
         embeddings_list = binary_data.get("embeddingsList")
         if embeddings_list is None:
             raise DeserializationError("Missing embeddings list")
-        if len(embeddings_list) != 1:
-            raise ValueError(
-                f"Expected embeddings list of lengt 1, got {len(embeddings_list)}"
+        related_count = embedding_file_header.get("relatedCount")
+        message_count = embedding_file_header.get("messageCount")
+        if len(embeddings_list) == 0:
+            expected = (related_count or 0) + (message_count or 0)
+            if expected > 0:
+                raise DeserializationError(f"Expected {expected} embeddings, got 0")
+        else:
+            if len(embeddings_list) == 1:
+                embeddings = embeddings_list[0]
+            else:
+                try:
+                    embeddings = np.concatenate(embeddings_list, axis=0)
+                except ValueError as e:
+                    raise DeserializationError(
+                        f"Incompatible embedding arrays: {e}"
+                    ) from e
+            pos = 0
+            pos += get_embeddings_from_binary_data(
+                embeddings,
+                json_data,
+                ("relatedTermsIndexData", "textEmbeddingData"),
+                pos,
+                related_count,
             )
-        embeddings = embeddings_list[0]
-        pos = 0
-        pos += get_embeddings_from_binary_data(
-            embeddings,
-            json_data,
-            ("relatedTermsIndexData", "textEmbeddingData"),
-            pos,
-            embedding_file_header.get("relatedCount"),
-        )
-        pos += get_embeddings_from_binary_data(
-            embeddings,
-            json_data,
-            ("messageIndexData", "indexData"),
-            pos,
-            embedding_file_header.get("messageCount"),
-        )
+            pos += get_embeddings_from_binary_data(
+                embeddings,
+                json_data,
+                ("messageIndexData", "indexData"),
+                pos,
+                message_count,
+            )
     return json_data
 
 
@@ -309,6 +329,8 @@ def deserialize_object(typ: Any, obj: Any) -> Any:
     # Non-generic: primitives and dataclasses.
     if origin is None:
         if is_primitive(typ):
+            if typ is int and isinstance(obj, bool):
+                raise DeserializationError(f"Expected {typ} but got {type(obj)}")
             if typ is int and type(obj) is float:
                 return int(obj)
             if typ is float and type(obj) is int:
@@ -337,7 +359,7 @@ def deserialize_object(typ: Any, obj: Any) -> Any:
 
     # Handle Literal.
     if origin is Literal:
-        if type(obj) is str and obj in get_args(typ):
+        if any(type(obj) is type(v) and obj == v for v in get_args(typ)):
             return obj
         raise DeserializationError(
             f"Expected one of {get_args(typ)} for Literal, but got {obj!r} of type {type(obj)}"

@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, Literal
 
 import numpy as np
 import pytest
@@ -273,3 +273,93 @@ def test_deserialize_knowledge_tag():
     obj = {"text": "important"}
     result = deserialize_knowledge("tag", obj)
     assert isinstance(result, Tag)
+
+
+def test_roundtrip_both_embedding_indexes_without_mutating_input(
+    sample_conversation_data: SampleData,
+):
+    """to_conversation_file_data preserves caller input and round-trips 2 embedding blocks."""
+    orig_related = sample_conversation_data["relatedTermsIndexData"][
+        "textEmbeddingData"
+    ]["embeddings"].copy()
+    orig_message = sample_conversation_data["messageIndexData"]["indexData"][
+        "embeddings"
+    ].copy()
+
+    file_data = to_conversation_file_data(sample_conversation_data)
+
+    # Caller's original dict must not have its embeddings cleared in place.
+    assert np.array_equal(
+        sample_conversation_data["relatedTermsIndexData"]["textEmbeddingData"][
+            "embeddings"
+        ],
+        orig_related,
+    )
+    assert np.array_equal(
+        sample_conversation_data["messageIndexData"]["indexData"]["embeddings"],
+        orig_message,
+    )
+
+    restored = from_conversation_file_data(file_data)
+    rel_data = restored.get("relatedTermsIndexData")
+    msg_data = restored.get("messageIndexData")
+    assert rel_data is not None
+    rel_text_emb = rel_data.get("textEmbeddingData")
+    assert rel_text_emb is not None
+    assert msg_data is not None
+    msg_index_data = msg_data.get("indexData")
+    assert msg_index_data is not None
+    rel_emb = rel_text_emb.get("embeddings")
+    msg_emb = msg_index_data.get("embeddings")
+    assert rel_emb is not None and np.array_equal(rel_emb, orig_related)
+    assert msg_emb is not None and np.array_equal(msg_emb, orig_message)
+
+
+def test_roundtrip_with_no_embeddings():
+    """Conversations with zero embeddings round-trip cleanly without raising."""
+    data = ConversationDataWithIndexes(
+        nameTag="empty",
+        messages=[],
+        tags=[],
+        semanticRefs=[],
+    )
+    file_data = to_conversation_file_data(data)
+    assert file_data["binaryData"].get("embeddingsList") == []
+    restored = from_conversation_file_data(file_data)
+    assert restored["nameTag"] == "empty"
+
+
+def test_from_conversation_file_data_empty_embeddings_with_nonzero_header_raises():
+    """An empty embeddingsList with non-zero header counts raises DeserializationError."""
+    json_data: ConversationJsonData[Any] = ConversationJsonData(
+        nameTag="bad",
+        messages=[],
+        tags=[],
+        semanticRefs=None,
+        fileHeader={"version": "0.1"},
+        embeddingFileHeader={"relatedCount": 2},
+    )
+    file_data: ConversationFileData[Any] = ConversationFileData(
+        jsonData=json_data,
+        binaryData=ConversationBinaryData(embeddingsList=[]),
+    )
+    with pytest.raises(DeserializationError, match="Expected 2 embeddings"):
+        from_conversation_file_data(file_data)
+
+
+def test_deserialize_object_rejects_bool_for_int():
+    """Booleans must not be accepted as int primitives."""
+    with pytest.raises(DeserializationError):
+        deserialize_object(int, True)
+    with pytest.raises(DeserializationError):
+        deserialize_object(int, False)
+
+
+def test_deserialize_object_non_string_literal_and_bool_distinction():
+    """Literal supports non-string values while keeping bool and int distinct."""
+    assert deserialize_object(Literal[1, 2], 2) == 2
+    assert deserialize_object(Literal[True], True) is True
+    with pytest.raises(DeserializationError):
+        deserialize_object(Literal[1], True)
+    with pytest.raises(DeserializationError):
+        deserialize_object(Literal[True], 1)
