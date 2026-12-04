@@ -4,7 +4,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import cast, Literal, Protocol
+from typing import cast, ClassVar, Literal, Protocol
 
 from ..aitools.embeddings import NormalizedEmbedding
 from ..storage.memory import property_index
@@ -199,15 +199,14 @@ async def lookup_term(
     ranges_in_scope: TextRangesInScope | None = None,
     knowledge_type: KnowledgeType | None = None,
 ) -> list[ScoredSemanticRefOrdinal] | None:
-    """Look up a term in the semantic reference index, optionally filtering by ranges in scope."""
-    if ranges_in_scope is not None:
-        # If ranges_in_scope has no actual text ranges, lookups can't possibly match.
+    """Look up a term in the semantic reference index, optionally filtering by scope or type."""
+    if ranges_in_scope is not None or knowledge_type is not None:
         return await lookup_term_filtered(
             semantic_ref_index,
             term,
             semantic_refs,
             lambda m, _: (not knowledge_type or m.knowledge_type == knowledge_type)
-            and ranges_in_scope.is_range_in_scope(m.range),
+            and (ranges_in_scope is None or ranges_in_scope.is_range_in_scope(m.range)),
         )
     return await semantic_ref_index.lookup_term(term.text)
 
@@ -285,12 +284,15 @@ class QueryEvalContext[TMessage: IMessage, TIndex: ITermToSemanticRefIndex]:
 
 
 async def lookup_knowledge_type(
-    semantic_refs: ISemanticRefCollection, knowledge_type: KnowledgeType
+    semantic_refs: ISemanticRefCollection,
+    knowledge_type: KnowledgeType,
+    ranges_in_scope: TextRangesInScope | None = None,
 ) -> list[ScoredSemanticRefOrdinal]:
     return [
         ScoredSemanticRefOrdinal(sr.semantic_ref_ordinal, 1.0)
         async for sr in semantic_refs
         if sr.knowledge.knowledge_type == knowledge_type
+        and (ranges_in_scope is None or ranges_in_scope.is_range_in_scope(sr.range))
     ]
 
 
@@ -434,6 +436,18 @@ type ScoreBoosterType = Callable[
 class MatchSearchTermExpr(MatchTermExpr):
     search_term: SearchTerm
     score_booster: ScoreBoosterType | None = None
+    matched_property_name: ClassVar[str | None] = None
+
+    def _is_term_matched(self, context: QueryEvalContext, term: Term) -> bool:
+        if self.matched_property_name is not None:
+            return context.matched_property_terms.has(self.matched_property_name, term)
+        return term in context.matched_terms
+
+    def _mark_term_matched(self, context: QueryEvalContext, term: Term) -> None:
+        if self.matched_property_name is not None:
+            context.matched_property_terms.add(self.matched_property_name, term)
+        else:
+            context.matched_terms.add(term)
 
     async def accumulate_matches(
         self, context: QueryEvalContext, matches: SemanticRefAccumulator
@@ -477,12 +491,12 @@ class MatchSearchTermExpr(MatchTermExpr):
     ) -> None:
         """Accumulate matches for a term or a related term."""
         if related_term is None:
-            if term not in context.matched_terms:
+            if not self._is_term_matched(context, term):
                 semantic_refs = await self.lookup_term(context, term)
                 matches.add_term_matches(term, semantic_refs, True)
-                context.matched_terms.add(term)
+                self._mark_term_matched(context, term)
         else:
-            if related_term not in context.matched_terms:
+            if not self._is_term_matched(context, related_term):
                 # If this related term had not already matched as a related term for some other term
                 # Minimize over counting
                 semantic_refs = await self.lookup_term(context, related_term)
@@ -492,7 +506,7 @@ class MatchSearchTermExpr(MatchTermExpr):
                 matches.add_term_matches_if_new(
                     term, semantic_refs, False, related_term.weight
                 )
-                context.matched_terms.add(related_term)
+                self._mark_term_matched(context, related_term)
 
 
 @dataclass
@@ -616,6 +630,8 @@ class MatchPropertySearchTermExpr(MatchTermExpr):
 
 
 class MatchTagExpr(MatchSearchTermExpr):
+    matched_property_name: ClassVar[str | None] = "tag"
+
     def __init__(self, tag_term: SearchTerm):
         self.tag_term = tag_term
         super().__init__(tag_term)
@@ -623,8 +639,12 @@ class MatchTagExpr(MatchSearchTermExpr):
     async def lookup_term(
         self, context: QueryEvalContext, term: Term
     ) -> list[ScoredSemanticRefOrdinal] | None:
-        if self.tag_term.term.text == "*":
-            return await lookup_knowledge_type(context.semantic_refs, "tag")
+        if term.text == "*":
+            return await lookup_knowledge_type(
+                context.semantic_refs,
+                "tag",
+                context.text_ranges_in_scope,
+            )
         else:
             return await lookup_term(
                 context.semantic_ref_index,
@@ -636,6 +656,8 @@ class MatchTagExpr(MatchSearchTermExpr):
 
 
 class MatchTopicExpr(MatchSearchTermExpr):
+    matched_property_name: ClassVar[str | None] = "topic"
+
     def __init__(self, topic: SearchTerm):
         self.topic = topic
         super().__init__(topic)
@@ -643,8 +665,12 @@ class MatchTopicExpr(MatchSearchTermExpr):
     async def lookup_term(
         self, context: QueryEvalContext, term: Term
     ) -> list[ScoredSemanticRefOrdinal] | None:
-        if self.topic.term.text == "*":
-            return await lookup_knowledge_type(context.semantic_refs, "topic")
+        if term.text == "*":
+            return await lookup_knowledge_type(
+                context.semantic_refs,
+                "topic",
+                context.text_ranges_in_scope,
+            )
         else:
             return await lookup_term(
                 context.semantic_ref_index,

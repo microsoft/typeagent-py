@@ -814,3 +814,146 @@ def test_dedupe_related_terms_accepts_default_compiled_terms() -> None:
     terms = [CompiledSearchTerm(Term("python")), CompiledSearchTerm(Term("java"))]
     dedupe_related_terms(terms, ensure_single_occurrence=True)
     assert [t.related_terms for t in terms] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_lookup_term_filters_by_knowledge_type_without_scope() -> None:
+    from typeagent.knowpro.interfaces import Tag, Topic
+    from typeagent.knowpro.knowledge_schema import ConcreteEntity
+
+    refs = [
+        SemanticRef(
+            semantic_ref_ordinal=0,
+            range=TextRange(TextLocation(0)),
+            knowledge=ConcreteEntity("python", ["language"]),
+        ),
+        SemanticRef(
+            semantic_ref_ordinal=1,
+            range=TextRange(TextLocation(0)),
+            knowledge=Topic("python"),
+        ),
+        SemanticRef(
+            semantic_ref_ordinal=2,
+            range=TextRange(TextLocation(0)),
+            knowledge=Tag("python"),
+        ),
+    ]
+    collection = MemorySemanticRefCollection(refs)
+    term_index = FakeTermIndex()
+    for sr in refs:
+        await term_index.add_term("python", sr.semantic_ref_ordinal)
+
+    topics = await lookup_term(
+        term_index,
+        Term("python"),
+        collection,
+        ranges_in_scope=None,
+        knowledge_type="topic",
+    )
+    assert topics is not None
+    assert [r.semantic_ref_ordinal for r in topics] == [1]
+
+    tags = await lookup_term(
+        term_index,
+        Term("python"),
+        collection,
+        ranges_in_scope=None,
+        knowledge_type="tag",
+    )
+    assert tags is not None
+    assert [r.semantic_ref_ordinal for r in tags] == [2]
+
+
+@pytest.mark.asyncio
+async def test_wildcard_topic_and_tag_respect_ranges_in_scope() -> None:
+    from typeagent.knowpro.interfaces import Tag, Topic
+    from typeagent.knowpro.query import MatchTagExpr, MatchTopicExpr
+
+    refs = [
+        SemanticRef(
+            semantic_ref_ordinal=0,
+            range=TextRange(TextLocation(0)),
+            knowledge=Topic("in-scope-topic"),
+        ),
+        SemanticRef(
+            semantic_ref_ordinal=1,
+            range=TextRange(TextLocation(5)),
+            knowledge=Topic("out-of-scope-topic"),
+        ),
+        SemanticRef(
+            semantic_ref_ordinal=2,
+            range=TextRange(TextLocation(0)),
+            knowledge=Tag("in-scope-tag"),
+        ),
+        SemanticRef(
+            semantic_ref_ordinal=3,
+            range=TextRange(TextLocation(5)),
+            knowledge=Tag("out-of-scope-tag"),
+        ),
+    ]
+    conv = FakeConversation(
+        messages=[FakeMessage(f"msg {i}", i) for i in range(6)],
+        semantic_refs=refs,
+    )
+    conv.semantic_ref_index = FakeTermIndex()
+
+    scope = TextRangesInScope()
+    scope.add_text_ranges(
+        TextRangeCollection([TextRange(TextLocation(0), TextLocation(1))])
+    )
+
+    ctx = QueryEvalContext(conv)
+    ctx.text_ranges_in_scope = scope
+    topic_matches = await MatchTopicExpr(SearchTerm(Term("*"))).eval(ctx)
+    assert topic_matches is not None
+    assert set(topic_matches.get_matched_values()) == {0}
+
+    ctx2 = QueryEvalContext(conv)
+    ctx2.text_ranges_in_scope = scope
+    tag_matches = await MatchTagExpr(SearchTerm(Term("*"))).eval(ctx2)
+    assert tag_matches is not None
+    assert set(tag_matches.get_matched_values()) == {2}
+
+
+@pytest.mark.asyncio
+async def test_topic_and_tag_matched_terms_do_not_suppress_other_kinds() -> None:
+    from typeagent.knowpro.interfaces import Tag, Topic
+    from typeagent.knowpro.knowledge_schema import ConcreteEntity
+    from typeagent.knowpro.query import MatchTagExpr, MatchTopicExpr
+
+    refs = [
+        SemanticRef(
+            semantic_ref_ordinal=0,
+            range=TextRange(TextLocation(0)),
+            knowledge=ConcreteEntity("python", ["language"]),
+        ),
+        SemanticRef(
+            semantic_ref_ordinal=1,
+            range=TextRange(TextLocation(0)),
+            knowledge=Topic("python"),
+        ),
+        SemanticRef(
+            semantic_ref_ordinal=2,
+            range=TextRange(TextLocation(0)),
+            knowledge=Tag("python"),
+        ),
+    ]
+    term_index = FakeTermIndex()
+    for sr in refs:
+        await term_index.add_term("python", sr.semantic_ref_ordinal)
+    conv = FakeConversation(
+        messages=[FakeMessage("python", 0)],
+        semantic_refs=refs,
+    )
+    conv.semantic_ref_index = term_index
+
+    expr = MatchTermsOrExpr(
+        [
+            MatchTopicExpr(SearchTerm(Term("python"))),
+            MatchTagExpr(SearchTerm(Term("python"))),
+            MatchSearchTermExpr(SearchTerm(Term("python"))),
+        ]
+    )
+    ctx = QueryEvalContext(conv)
+    matches = await expr.eval(ctx)
+    assert set(matches.get_matched_values()) == {0, 1, 2}

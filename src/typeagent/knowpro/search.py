@@ -423,12 +423,11 @@ class QueryCompiler:
             threads = self.secondary_indexes.threads
         if filter and filter.thread_description and threads:
             threads_in_scope = await threads.lookup_thread(filter.thread_description)
-            if threads_in_scope:
-                scope_selectors.append(
-                    ThreadSelector(
-                        [threads.threads[t.thread_ordinal] for t in threads_in_scope]
-                    )
+            scope_selectors.append(
+                ThreadSelector(
+                    [threads.threads[t.thread_ordinal] for t in threads_in_scope or []]
                 )
+            )
 
         return GetScopeExpr(scope_selectors) if scope_selectors else None
 

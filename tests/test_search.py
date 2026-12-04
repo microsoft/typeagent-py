@@ -111,3 +111,78 @@ async def test_search_conversation_knowledge_non_searchable_returns_none() -> No
     )
     result = await search_conversation_knowledge(conv, group)
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_unmatched_thread_description_scopes_to_empty() -> None:
+    """An unmatched thread_description filter must scope to zero matches, not unfiltered."""
+    from typeagent.knowpro.interfaces import (
+        ScoredThreadOrdinal,
+        SemanticRef,
+        TextLocation,
+        TextRange,
+        Thread,
+        WhenFilter,
+    )
+    from typeagent.knowpro.knowledge_schema import ConcreteEntity
+
+    class EmptyLookupThreads:
+        def __init__(self) -> None:
+            self.threads: list[Thread] = [
+                Thread(
+                    description="cooking",
+                    ranges=[TextRange(TextLocation(0), TextLocation(1))],
+                )
+            ]
+
+        async def add_thread(self, thread: Thread) -> None:
+            self.threads.append(thread)
+
+        async def lookup_thread(
+            self,
+            thread_description: str,
+            max_matches: int | None = None,
+            threshold_score: float | None = None,
+        ) -> list[ScoredThreadOrdinal]:
+            return []
+
+        def clear(self) -> None:
+            self.threads.clear()
+
+        async def build_index(self) -> None:
+            pass
+
+        def serialize(self):
+            return {"threads": []}
+
+        def deserialize(self, data) -> None:
+            pass
+
+    sr = SemanticRef(
+        semantic_ref_ordinal=0,
+        range=TextRange(TextLocation(0)),
+        knowledge=ConcreteEntity("python", ["language"]),
+    )
+    term_index = FakeTermIndex()
+    await term_index.add_term("python", 0)
+    conv = FakeConversation(
+        messages=[FakeMessage("python", 0)],
+        semantic_refs=[sr],
+        has_secondary_indexes=True,
+    )
+    await conv.ensure_initialized()
+    conv.semantic_ref_index = term_index
+    assert conv.secondary_indexes is not None
+    conv.secondary_indexes.threads = EmptyLookupThreads()  # type: ignore[assignment]
+
+    group = SearchTermGroup(
+        boolean_op="or",
+        terms=[SearchTerm(term=Term("python"))],
+    )
+    result = await search_conversation_knowledge(
+        conv,
+        group,
+        when_filter=WhenFilter(thread_description="nonexistent"),
+        options=SearchOptions(exact_match=True),
+    )
+    assert result == {}
