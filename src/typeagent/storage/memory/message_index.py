@@ -70,11 +70,39 @@ class MessageTextIndex(IMessageTextEmbeddingIndex):
     async def is_empty(self) -> bool:
         return await self.text_location_index.is_empty()
 
+    def _next_message_ordinal_sync(self) -> MessageOrdinal | None:
+        locations = getattr(self.text_location_index, "_text_locations", None)
+        if not isinstance(locations, list):
+            return None
+        if not locations:
+            return 0
+        return max(loc.message_ordinal for loc in locations) + 1
+
+    def _positions_for_message_ordinals(
+        self, ordinals_to_search: list[MessageOrdinal]
+    ) -> list[int] | None:
+        locations = getattr(self.text_location_index, "_text_locations", None)
+        if not isinstance(locations, list):
+            return None
+        if not ordinals_to_search:
+            return []
+        ordinal_set = set(ordinals_to_search)
+        return [
+            pos
+            for pos, loc in enumerate(locations)
+            if loc.message_ordinal in ordinal_set
+        ]
+
     async def add_messages[TMessage: IMessage](
         self,
         messages: Iterable[TMessage],
     ) -> None:
-        base_message_ordinal: MessageOrdinal = await self.text_location_index.size()
+        next_ordinal = self._next_message_ordinal_sync()
+        base_message_ordinal: MessageOrdinal = (
+            next_ordinal
+            if next_ordinal is not None
+            else await self.text_location_index.size()
+        )
         message_list = list(messages)
         if not message_list:
             return
@@ -143,10 +171,10 @@ class MessageTextIndex(IMessageTextEmbeddingIndex):
         max_matches: int | None = None,
         threshold_score: float | None = None,
     ) -> list[ScoredMessageOrdinal]:
-        max_matches = max_matches or self.settings.embedding_index_settings.max_matches
-        threshold_score = (
-            threshold_score or self.settings.embedding_index_settings.min_score
-        )
+        if max_matches is None:
+            max_matches = self.settings.embedding_index_settings.max_matches
+        if threshold_score is None:
+            threshold_score = self.settings.embedding_index_settings.min_score
         scored_text_locations = await self.text_location_index.lookup_text(
             message_text, max_matches, threshold_score
         )
@@ -159,8 +187,15 @@ class MessageTextIndex(IMessageTextEmbeddingIndex):
         max_matches: int | None = None,
         threshold_score: float | None = None,
     ) -> list[ScoredMessageOrdinal]:
+        subset_positions = self._positions_for_message_ordinals(ordinals_to_search)
+        if subset_positions is not None:
+            if not subset_positions:
+                return []
+            target_positions = subset_positions
+        else:
+            target_positions = ordinals_to_search
         scored_text_locations = await self.text_location_index.lookup_text_in_subset(
-            message_text, ordinals_to_search, max_matches, threshold_score
+            message_text, target_positions, max_matches, threshold_score
         )
         return self.to_scored_message_ordinals(scored_text_locations)
 
@@ -177,8 +212,15 @@ class MessageTextIndex(IMessageTextEmbeddingIndex):
         max_matches: int | None = None,
         threshold_score: float | None = None,
     ) -> list[ScoredMessageOrdinal]:
+        subset_positions = self._positions_for_message_ordinals(ordinals_to_search)
+        if subset_positions is not None:
+            if not subset_positions:
+                return []
+            target_positions = subset_positions
+        else:
+            target_positions = ordinals_to_search
         scored_text_locations = self.text_location_index.lookup_in_subset_by_embedding(
-            text_embedding, ordinals_to_search, max_matches, threshold_score
+            text_embedding, target_positions, max_matches, threshold_score
         )
         return self.to_scored_message_ordinals(scored_text_locations)
 
@@ -214,5 +256,6 @@ class MessageTextIndex(IMessageTextEmbeddingIndex):
     async def deserialize(self, data: MessageTextIndexData) -> None:
         index_data = data.get("indexData")
         if index_data is None:
+            self.text_location_index.clear()
             return
         self.text_location_index.deserialize(index_data)
