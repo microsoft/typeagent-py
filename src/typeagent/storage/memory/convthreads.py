@@ -1,6 +1,9 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import numpy as np
+
+from ...aitools.embeddings import NormalizedEmbedding
 from ...aitools.vectorbase import TextEmbeddingIndexSettings, VectorBase
 from ...knowpro.interfaces import (
     ConversationThreadData,
@@ -48,10 +51,14 @@ class ConversationThreads(IConversationThreads):
         self.vector_base.clear()
 
     async def build_index(self) -> None:
-        self.vector_base.clear()  # Just in case
-        await self.vector_base.add_keys(
+        if not self.threads:
+            self.vector_base.clear()
+            return
+        embeddings = await self.vector_base.get_embeddings(
             [t.description for t in self.threads], cache=False
         )
+        self.vector_base.clear()
+        self.vector_base.add_embeddings(None, embeddings)
 
     def serialize(self) -> ConversationThreadData[ThreadDataItem]:
         thread_data: list[ThreadDataItem] = []
@@ -60,22 +67,55 @@ class ConversationThreads(IConversationThreads):
             thread_data.append(
                 ThreadDataItem(
                     thread=thread.serialize(),
-                    embedding=list(emb) if emb is not None else None,
+                    embedding=emb.tolist() if emb is not None else None,
                 )
             )
 
         return ConversationThreadData(threads=thread_data)
 
     def deserialize(self, data: ConversationThreadData[ThreadDataItem]) -> None:
-        self.clear()
-        thread_data = data.get("threads")
-        if thread_data is None:
+        raw_items = data.get("threads")
+        if raw_items is None:
+            self.clear()
             return
-        for item in thread_data:
-            thread_data = item["thread"]
-            embedding = item["embedding"]
-            thread = Thread.deserialize(thread_data)
-            self.threads.append(thread)
-            if embedding is not None:
-                # assert isinstance(embedding, list), "Expected embedding to be a list"
-                self.vector_base.add_embedding(thread_data["description"], embedding)
+
+        # Parse and validate everything before mutating existing state.
+        new_threads: list[Thread] = []
+        parsed_embeddings: list[NormalizedEmbedding | None] = []
+        expected_dim: int | None = None
+        for item in raw_items:
+            raw_thread = item["thread"]
+            thread = Thread.deserialize(raw_thread)
+            raw_embedding = item.get("embedding")
+            if raw_embedding is not None:
+                emb_arr = np.asarray(raw_embedding, dtype=np.float32)
+                if emb_arr.ndim != 1 or len(emb_arr) == 0:
+                    raise ValueError(
+                        f"Expected non-empty 1D embedding, got shape {emb_arr.shape}"
+                    )
+                if expected_dim is None:
+                    expected_dim = len(emb_arr)
+                elif len(emb_arr) != expected_dim:
+                    raise ValueError(
+                        f"Embedding size mismatch: expected {expected_dim}, "
+                        f"got {len(emb_arr)}"
+                    )
+                parsed_embeddings.append(emb_arr)
+            else:
+                parsed_embeddings.append(None)
+            new_threads.append(thread)
+
+        present_count = sum(emb is not None for emb in parsed_embeddings)
+        if 0 < present_count < len(new_threads):
+            raise ValueError(
+                "Thread embeddings must be provided for all threads or none"
+            )
+
+        new_vector_base = VectorBase(self.vector_base.settings)
+        if present_count > 0:
+            for thread, emb_arr in zip(new_threads, parsed_embeddings):
+                assert emb_arr is not None
+                new_vector_base.add_embedding(thread.description, emb_arr)
+
+        self.threads = new_threads
+        self.vector_base = new_vector_base
