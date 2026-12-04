@@ -233,9 +233,86 @@ async def test_build_message_index(needs_auth: None):
     storage_provider = await conversation.settings.get_storage_provider()
     await build_message_index(conversation, storage_provider)
 
-    # TODO: The final assert triggers; fix this
-    # assert conversation.secondary_indexes is not None
-    # assert conversation.secondary_indexes.message_index is not None
-    # assert (
-    #     len(conversation.secondary_indexes.message_index.text_location_index.index) == 3
-    # )
+
+@pytest.mark.asyncio
+async def test_add_messages_increments_ordinal_after_multichunk_message() -> None:
+    """Subsequent add_messages() calls must advance by message ordinal, not chunk count."""
+    from typeagent.aitools.model_adapters import create_test_embedding_model
+    from typeagent.aitools.vectorbase import TextEmbeddingIndexSettings
+
+    settings = MessageTextIndexSettings(
+        TextEmbeddingIndexSettings(create_test_embedding_model())
+    )
+    index = MessageTextIndex(settings)
+
+    await index.add_messages([FakeMessage(["chunk a", "chunk b", "chunk c"])])
+    await index.add_messages([FakeMessage(["chunk d"])])
+
+    assert [index.text_location_index.get(i) for i in range(4)] == [
+        TextLocation(0, 0),
+        TextLocation(0, 1),
+        TextLocation(0, 2),
+        TextLocation(1, 0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_lookup_messages_in_subset_maps_message_ordinals_across_multichunk_messages() -> (
+    None
+):
+    """Subset lookup must map message ordinals to all of their chunk positions."""
+    from typeagent.aitools.model_adapters import create_test_embedding_model
+    from typeagent.aitools.vectorbase import TextEmbeddingIndexSettings
+
+    settings = MessageTextIndexSettings(
+        TextEmbeddingIndexSettings(create_test_embedding_model(), min_score=0.0)
+    )
+    index = MessageTextIndex(settings)
+
+    await index.add_messages(
+        [
+            FakeMessage(["alpha topic", "beta topic"]),
+            FakeMessage(["gamma topic"]),
+        ]
+    )
+
+    msg1_matches = await index.lookup_messages_in_subset(
+        "gamma topic", [1], threshold_score=0.0
+    )
+    assert [m.message_ordinal for m in msg1_matches] == [1]
+
+    msg0_chunk1_matches = await index.lookup_messages_in_subset(
+        "beta topic", [0], threshold_score=0.99
+    )
+    assert [m.message_ordinal for m in msg0_chunk1_matches] == [0]
+
+    gamma_emb = await index.generate_embedding("gamma topic")
+    emb_matches = await index.lookup_in_subset_by_embedding(
+        gamma_emb, [1], threshold_score=0.0
+    )
+    assert [m.message_ordinal for m in emb_matches] == [1]
+
+    assert await index.lookup_messages_in_subset("gamma topic", [99]) == []
+
+
+@pytest.mark.asyncio
+async def test_lookup_messages_preserves_zero_threshold_and_deserialize_none_clears() -> (
+    None
+):
+    """threshold_score=0.0 must not be replaced by settings.min_score, and None clears."""
+    from typeagent.aitools.model_adapters import create_test_embedding_model
+    from typeagent.aitools.vectorbase import TextEmbeddingIndexSettings
+
+    settings = MessageTextIndexSettings(
+        TextEmbeddingIndexSettings(create_test_embedding_model(), min_score=0.9999)
+    )
+    index = MessageTextIndex(settings)
+    await index.add_messages(
+        [FakeMessage(["distinct alpha"]), FakeMessage(["distinct beta"])]
+    )
+
+    matches = await index.lookup_messages("distinct alpha", threshold_score=0.0)
+    assert len(matches) == 2
+
+    await index.deserialize(MessageTextIndexData(indexData=None))
+    assert await index.size() == 0

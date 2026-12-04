@@ -144,3 +144,70 @@ def test_get_returns_correct_location(
     assert index.get(1) == TextLocation(20, 1)
     assert index.get(2) == TextLocation(30, 0)
     assert index.get(3) is None
+
+
+@pytest.mark.asyncio
+async def test_deserialize_empty_with_none_embeddings_clears_index(
+    index: TextToTextLocationIndex,
+) -> None:
+    await index.add_text_location("hello", TextLocation(0, 0))
+    assert await index.size() == 1
+
+    index.deserialize(TextToTextLocationIndexData(textLocations=[], embeddings=None))
+    assert await index.size() == 0
+    assert index.get(0) is None
+
+
+@pytest.mark.asyncio
+async def test_deserialize_error_preserves_existing_state(
+    index: TextToTextLocationIndex,
+) -> None:
+    await index.add_text_location("keep me", TextLocation(5, 0))
+    assert await index.size() == 1
+
+    with pytest.raises(ValueError, match="No embeddings found"):
+        index.deserialize(
+            TextToTextLocationIndexData(
+                textLocations=[{"messageOrdinal": 0, "chunkOrdinal": 0}],
+                embeddings=None,
+            )
+        )
+    assert await index.size() == 1
+    assert index.get(0) == TextLocation(5, 0)
+
+    with pytest.raises(ValueError, match="corrupt"):
+        index.deserialize(
+            TextToTextLocationIndexData(
+                textLocations=[{"messageOrdinal": 0, "chunkOrdinal": 0}],
+                embeddings=np.zeros((2, 3), dtype=np.float32),
+            )
+        )
+    assert await index.size() == 1
+    assert index.get(0) == TextLocation(5, 0)
+
+
+@pytest.mark.asyncio
+async def test_lookup_text_uses_settings_min_score_when_threshold_omitted() -> None:
+    model = create_test_embedding_model()
+    settings = TextEmbeddingIndexSettings(model, min_score=0.0)
+    idx = TextToTextLocationIndex(settings)
+
+    await idx.add_text_locations_with_embeddings(
+        [TextLocation(0, 0), TextLocation(1, 0)],
+        [
+            np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            np.array([0.5, np.sqrt(0.75), 0.0], dtype=np.float32),
+        ],
+    )
+    query_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    async def _fixed_embedding(text: str, cache: bool = True) -> np.ndarray:
+        del text, cache
+        return query_vec
+
+    idx.generate_embedding = _fixed_embedding  # type: ignore[method-assign]
+    matches = await idx.lookup_text("query")
+    assert [m.text_location for m in matches] == [
+        TextLocation(0, 0),
+        TextLocation(1, 0),
+    ]

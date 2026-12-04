@@ -76,6 +76,8 @@ class TextToTextLocationIndex(ITextToTextLocationIndex):
         self,
         text_and_locations: list[tuple[str, TextLocation]],
     ) -> None:
+        if not text_and_locations:
+            return
         await self._embedding_index.add_texts([text for text, _ in text_and_locations])
         self._text_locations.extend([loc for _, loc in text_and_locations])
 
@@ -105,7 +107,7 @@ class TextToTextLocationIndex(ITextToTextLocationIndex):
         matches = self._embedding_index.get_indexes_of_nearest(
             embedding,
             max_matches=max_matches,
-            min_score=threshold_score if threshold_score is not None else 0.85,
+            min_score=threshold_score,
         )
         return [
             ScoredTextLocation(self._text_locations[match.item], match.score)
@@ -193,17 +195,22 @@ class TextToTextLocationIndex(ITextToTextLocationIndex):
         )
 
     def deserialize(self, data: TextToTextLocationIndexData) -> None:
-        self._text_locations.clear()
-        self._embedding_index.clear()
         text_locations = data["textLocations"]
         embeddings = data["embeddings"]
 
         if embeddings is None:
+            if not text_locations:
+                self._text_locations.clear()
+                self._embedding_index.clear()
+                return
             raise ValueError("No embeddings found")
         if len(text_locations) != len(embeddings):
             raise ValueError(
                 f"TextToTextLocationIndexData corrupt. textLocation.length {len(text_locations)} != {len(embeddings)}"
             )
 
-        self._text_locations = [TextLocation.deserialize(loc) for loc in text_locations]
+        deserialized_locations = [
+            TextLocation.deserialize(loc) for loc in text_locations
+        ]
         self._embedding_index.deserialize(embeddings)
+        self._text_locations = deserialized_locations
