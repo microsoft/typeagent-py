@@ -315,9 +315,9 @@ class SearchQueryCompiler:
             self.compile_action_term_as_search_terms(
                 filter.action_search_term, term_group, False
             )
-        if filter.search_terms is not None:
+        if filter.search_terms:
             self.compile_search_terms(filter.search_terms, term_group)
-        elif len(term_group.terms) == 0:
+        if len(term_group.terms) == 0:
             # Summary
             term_group.terms.append(create_property_search_term("topic", "*"))
         return term_group
@@ -343,6 +343,18 @@ class SearchQueryCompiler:
             if when is None:
                 when = WhenFilter()
             when.date_range = date_range_from_datetime_range(filter.time_range)
+        if self.lang_search_filter.knowledgeType is not None:
+            if when is None:
+                when = WhenFilter()
+            when.knowledge_type = self.lang_search_filter.knowledgeType
+        if self.lang_search_filter.threadDescription is not None:
+            if when is None:
+                when = WhenFilter()
+            when.thread_description = self.lang_search_filter.threadDescription
+        if self.lang_search_filter.tags:
+            if when is None:
+                when = WhenFilter()
+            when.tags = list(self.lang_search_filter.tags)
         return when
 
     def compile_action_term_as_search_terms(
@@ -398,7 +410,8 @@ class SearchQueryCompiler:
                     terms=[],
                 )
                 self.add_entity_term_to_group(term, or_max)
-                term_group.terms.append(optimize_or_max(or_max))
+                if or_max.terms:
+                    term_group.terms.append(optimize_or_max(or_max))
             self.dedupe = save_dedupe
         else:
             for term in entity_terms:
@@ -410,7 +423,7 @@ class SearchQueryCompiler:
                 for facet in term.facets:
                     if facet.facet_value not in (None, "*"):
                         self.add_property_term_to_group(
-                            facet.facet_value, "topic", term_group
+                            PropertyNames.Topic.value, facet.facet_value, term_group
                         )
 
     def compile_entity_terms_as_search_terms(
@@ -471,7 +484,11 @@ class SearchQueryCompiler:
             if len(term_group.terms) == 1:
                 term_group = cast(SearchTermGroup, term_group.terms[0])
         else:
-            term_group = self.compile_subject_and_verb(action_term)
+            term_group = (
+                self.compile_subject_and_verb(action_term)
+                if include_verbs
+                else self.compile_subject(action_term)
+            )
 
         self.dedupe = save_dedupe
         return term_group
