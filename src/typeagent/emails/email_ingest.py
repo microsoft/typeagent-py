@@ -3,6 +3,7 @@
 
 from datetime import datetime, timezone
 from email import message_from_string
+from email.errors import HeaderParseError
 from email.header import decode_header, Header, make_header
 from email.message import Message
 from email.utils import parsedate_to_datetime
@@ -19,7 +20,26 @@ def decode_encoded_words(value: str) -> str:
     if not value:
         return ""
 
-    return str(make_header(decode_header(value)))
+    try:
+        parts = decode_header(value)
+    except (HeaderParseError, ValueError):
+        return value
+
+    try:
+        return str(make_header(parts))
+    except (HeaderParseError, LookupError, UnicodeDecodeError, ValueError):
+        normalized: list[tuple[bytes | str, str | None]] = []
+        for part, charset in parts:
+            if isinstance(part, bytes):
+                encoding = charset or "latin-1"
+                try:
+                    decoded = part.decode(encoding, errors="replace")
+                except LookupError:
+                    decoded = part.decode("latin-1")
+                normalized.append((decoded.encode("utf-8"), "utf-8"))
+            else:
+                normalized.append((part, charset))
+        return str(make_header(normalized))
 
 
 # Coerce an email header value to str or None.
@@ -99,14 +119,21 @@ def ingest_email_message(msg: Message, max_chunk_length: int) -> EmailMessage:
         id=_header_to_str(msg.get("Message-ID")),
     )
     timestamp: str | None = None
-    timestamp_date = msg.get("Date", None)
-    if timestamp_date is not None:
-        parsed_date = parsedate_to_datetime(timestamp_date)
-        if parsed_date.tzinfo is None:
-            # RFC 5322 "-0000": time is UTC but the origin zone is unknown.
-            parsed_date = parsed_date.replace(tzinfo=timezone.utc)
-        # Normalize to UTC so timestamps sort lexicographically across senders.
-        timestamp = format_timestamp_utc(parsed_date)
+    timestamp_date = _header_to_str(msg.get("Date"))
+    if timestamp_date:
+        try:
+            parsed_date = parsedate_to_datetime(timestamp_date)
+        except (TypeError, ValueError):
+            parsed_date = None
+        if parsed_date is not None:
+            if parsed_date.tzinfo is None:
+                # RFC 5322 "-0000": time is UTC but the origin zone is unknown.
+                parsed_date = parsed_date.replace(tzinfo=timezone.utc)
+            try:
+                # Normalize to UTC so timestamps sort lexicographically across senders.
+                timestamp = format_timestamp_utc(parsed_date)
+            except (OverflowError, ValueError):
+                timestamp = None
 
     # Get email body.
     # If the email was a reply, then ensure we only pick up the latest response
@@ -131,14 +158,16 @@ def is_reply(msg: Message) -> bool:
 
 
 def is_forwarded(msg: Message) -> bool:
-    subject = msg.get("Subject", "").upper()
+    subject = (
+        decode_encoded_words(_header_to_str(msg.get("Subject"), "")).strip().upper()
+    )
     return subject.startswith("FW:") or subject.startswith("FWD:")
 
 
 # Return all sub-parts of a forwarded email text in MIME format
 def get_forwarded_email_parts(email_text: str) -> list[str]:
     # Forwarded emails often start with "From:" lines, so we can split on those
-    split_delimiter = re.compile(r"(?=From:)", re.IGNORECASE)
+    split_delimiter = re.compile(r"(?=^From:)", re.IGNORECASE | re.MULTILINE)
     parts: list[str] = split_delimiter.split(email_text)
     return _remove_empty_strings(parts)
 
@@ -151,9 +180,9 @@ _THREAD_DELIMITERS = re.compile(
             r"^sent: .+$",  # Sent: ...
             r"^to: .+$",  # To: ...
             r"^subject: .+$",  # Subject: ...
-            r"^-{2,}\s*Original Message\s*-{2,}$",  # -----Original Message-----
+            r"^-{2,}\s*Original Message\s*-{2,}\r?$",  # -----Original Message-----
             r"^-{2,}\s*Forwarded by.*$",  # ----- Forwarded by
-            r"^_{5,}$",  # _________
+            r"^_{5,}\r?$",  # _________
             r"^on .+wrote:\s*(?:\r?\n\s*)+>",  # On ... wrote: followed by quoted text
         ]
     ),
@@ -217,17 +246,63 @@ def _decode_email_payload(part: Message) -> str:
     return ""
 
 
+def _split_address_header(header: str) -> list[str]:
+    """Split a comma-separated address header outside quotes, comments, and angle brackets."""
+    addresses: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    angle_depth = 0
+    comment_depth = 0
+    escaped = False
+
+    for ch in header:
+        if escaped:
+            current.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and (in_quotes or comment_depth > 0):
+            current.append(ch)
+            escaped = True
+            continue
+        if ch == '"' and comment_depth == 0:
+            in_quotes = not in_quotes
+            current.append(ch)
+            continue
+        if not in_quotes:
+            if ch == "(":
+                comment_depth += 1
+            elif ch == ")" and comment_depth > 0:
+                comment_depth -= 1
+            elif comment_depth == 0:
+                if ch == "<":
+                    angle_depth += 1
+                elif ch == ">" and angle_depth > 0:
+                    angle_depth -= 1
+                elif ch == "," and angle_depth == 0:
+                    addresses.append("".join(current))
+                    current = []
+                    continue
+        current.append(ch)
+
+    if current:
+        addresses.append("".join(current))
+    return addresses
+
+
 def _import_address_headers(headers: list[str]) -> list[str]:
-    if len(headers) == 0:
-        return headers
-    unique_addresses: set[str] = set()
+    if not headers:
+        return []
+    unique_addresses: list[str] = []
+    seen: set[str] = set()
     for header in headers:
         if header:
-            addresses = _remove_empty_strings(str(header).split(","))
+            addresses = _remove_empty_strings(_split_address_header(str(header)))
             for address in addresses:
-                unique_addresses.add(address)
+                if address not in seen:
+                    seen.add(address)
+                    unique_addresses.append(address)
 
-    return list(unique_addresses)
+    return unique_addresses
 
 
 def _remove_empty_strings(strings: list[str]) -> list[str]:
@@ -240,7 +315,7 @@ def _remove_empty_strings(strings: list[str]) -> list[str]:
 
 
 def _text_to_chunks(text: str, max_chunk_length: int) -> list[str]:
-    if len(text) < max_chunk_length:
+    if len(text) <= max_chunk_length:
         return [text]
 
     paragraphs = _split_into_paragraphs(text)
@@ -248,7 +323,7 @@ def _text_to_chunks(text: str, max_chunk_length: int) -> list[str]:
 
 
 def _split_into_paragraphs(text: str) -> list[str]:
-    return _remove_empty_strings(re.split(r"\n{2,}", text))
+    return _remove_empty_strings(re.split(r"(?:\r?\n){2,}", text))
 
 
 def _merge_chunks(

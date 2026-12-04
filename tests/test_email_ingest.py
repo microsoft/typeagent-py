@@ -1,11 +1,20 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+from email.header import Header
+from email.message import Message
+from typing import Any, cast
+
 from typeagent.emails.email_ingest import (
+    _import_address_headers,
     _merge_chunks,
     _split_into_paragraphs,
     _text_to_chunks,
+    decode_encoded_words,
+    get_forwarded_email_parts,
+    get_last_response_in_thread,
     ingest_email_string,
+    is_forwarded,
 )
 
 
@@ -128,3 +137,98 @@ class TestEmailTimestampNormalization:
         assert (
             self._timestamp("Mon, 1 Jan 2024 12:00:00 -0000") == "2024-01-01T12:00:00Z"
         )
+
+    def test_malformed_date_returns_none_instead_of_raising(self) -> None:
+        assert self._timestamp("not-a-date") is None
+        assert self._timestamp("") is None
+        assert self._timestamp("Mon, 32 Jan 2024 10:00:00 +0000") is None
+
+
+class TestCrlfHandling:
+    def test_split_into_paragraphs_supports_crlf(self) -> None:
+        text = "para1\r\n\r\npara2\r\n\r\npara3"
+        assert _split_into_paragraphs(text) == ["para1", "para2", "para3"]
+
+    def test_text_to_chunks_preserves_all_crlf_paragraphs(self) -> None:
+        text = "A" * 10 + "\r\n\r\n" + "B" * 10 + "\r\n\r\n" + "C" * 10
+        result = _text_to_chunks(text, max_chunk_length=12)
+        assert result == ["A" * 10, "B" * 10, "C" * 10]
+
+    def test_text_to_chunks_exact_max_length_stays_single_chunk(self) -> None:
+        text = "abcde\n\n\nfghij"
+        assert _text_to_chunks(text, max_chunk_length=len(text)) == [text]
+
+    def test_get_last_response_in_thread_strips_crlf_delimiters(self) -> None:
+        reply_original = (
+            "Thanks!\r\n\r\n-----Original Message-----\r\n"
+            "From: bob@example.com\r\n\r\nOld body"
+        )
+        assert get_last_response_in_thread(reply_original) == "Thanks!"
+
+        reply_underscores = "Thanks!\r\n\r\n__________\r\nOld body"
+        assert get_last_response_in_thread(reply_underscores) == "Thanks!"
+
+
+class TestAddressHeaderParsing:
+    def test_preserves_quoted_display_name_with_comma(self) -> None:
+        headers = ['"Doe, Jane" <jane@example.com>, "Smith, Bob" <bob@example.com>']
+        assert _import_address_headers(headers) == [
+            '"Doe, Jane" <jane@example.com>',
+            '"Smith, Bob" <bob@example.com>',
+        ]
+
+    def test_preserves_escaped_quotes_and_comments_with_commas(self) -> None:
+        headers = [
+            '"Quote \\"A, B\\"" <ab@example.com>, Alice (Eng, Core) <alice@example.com>'
+        ]
+        assert _import_address_headers(headers) == [
+            '"Quote \\"A, B\\"" <ab@example.com>',
+            "Alice (Eng, Core) <alice@example.com>",
+        ]
+
+    def test_deduplicates_deterministically_in_first_seen_order(self) -> None:
+        headers = [
+            "bob@example.com, alice@example.com",
+            "alice@example.com, carol@example.com",
+        ]
+        assert _import_address_headers(headers) == [
+            "bob@example.com",
+            "alice@example.com",
+            "carol@example.com",
+        ]
+
+
+class TestHeaderDecodingAndForwarding:
+    def test_decode_encoded_words_handles_unknown_charset_and_invalid_bytes(
+        self,
+    ) -> None:
+        assert decode_encoded_words("=?x-unknown?b?SGVsbG8=?=") == "Hello"
+        decoded = decode_encoded_words("Prefix =?utf-8?q?=FF?= Suffix")
+        assert "Prefix" in decoded
+        assert "Suffix" in decoded
+        assert "\ufffd" in decoded
+
+    def test_is_forwarded_handles_header_object_and_encoded_subject(self) -> None:
+        msg_header = Message()
+        msg_header["Subject"] = cast(Any, Header("Fwd: Project update", "utf-8"))
+        assert is_forwarded(msg_header) is True
+
+        msg_encoded = Message()
+        msg_encoded["Subject"] = "=?utf-8?q?Fwd:_M=C3=BCnchen?="
+        assert is_forwarded(msg_encoded) is True
+
+        msg_plain = Message()
+        msg_plain["Subject"] = "Re: Project update"
+        assert is_forwarded(msg_plain) is False
+
+    def test_get_forwarded_email_parts_ignores_inline_from_colon(self) -> None:
+        text = (
+            "From: alice@example.com\n\n"
+            "Please collect the parcel from: reception.\n\n"
+            "From: bob@example.com\n\n"
+            "Earlier message"
+        )
+        parts = get_forwarded_email_parts(text)
+        assert len(parts) == 2
+        assert "Please collect the parcel from: reception." in parts[0]
+        assert parts[1].startswith("From: bob@example.com")
