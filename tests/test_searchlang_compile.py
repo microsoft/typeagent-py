@@ -8,7 +8,11 @@ import datetime
 from typing import Literal
 
 from typeagent.knowpro.date_time_schema import DateTime, DateTimeRange, DateVal, TimeVal
-from typeagent.knowpro.interfaces import SearchTerm, SearchTermGroup
+from typeagent.knowpro.interfaces import (
+    PropertySearchTerm,
+    SearchTerm,
+    SearchTermGroup,
+)
 from typeagent.knowpro.search_query_schema import (
     ActionTerm,
     EntityTerm,
@@ -704,3 +708,88 @@ class TestCompileActionTermAsSearchTerms:
         compiler.compile_action_term_as_search_terms(action, outer, use_or_max=True)
         # or_max only appended if non-empty
         assert len(outer.terms) == 0
+
+
+class TestSearchLangCompilerRegressions:
+    def test_entity_facet_topic_property_uses_topic_as_property_name(self) -> None:
+        compiler = make_compiler()
+        facet = FacetTerm(facet_name="profession", facet_value="writer")
+        f = make_filter(entities=[make_entity("Bob", facets=[facet])])
+        group = compiler.compile_term_group(f)
+
+        prop_terms = [t for t in group.terms if isinstance(t, PropertySearchTerm)]
+        assert any(
+            t.property_name == "topic" and t.property_value.term.text == "writer"
+            for t in prop_terms
+        )
+        assert not any(
+            isinstance(t.property_name, SearchTerm)
+            and t.property_name.term.text == "writer"
+            and t.property_value.term.text == "topic"
+            for t in prop_terms
+        )
+
+    def test_compile_action_term_without_targets_respects_include_verbs_false(
+        self,
+    ) -> None:
+        compiler = make_compiler()
+        action = make_action(
+            actor=[make_entity("Alice")], verbs=["spoke"], targets=None
+        )
+        group = compiler.compile_action_term(action, use_and=True, include_verbs=False)
+        prop_terms = [t for t in group.terms if isinstance(t, PropertySearchTerm)]
+        assert any(
+            t.property_name == "subject" and t.property_value.term.text == "Alice"
+            for t in prop_terms
+        )
+        assert not any(t.property_name == "verb" for t in prop_terms)
+
+    def test_fallback_query_drops_verbs_without_target_entities(self) -> None:
+        conv = FakeConversation()
+        action = make_action(
+            actor=[make_entity("Alice")], verbs=["spoke"], targets=None
+        )
+        query = make_query([make_filter(action=action)])
+        options = LanguageQueryCompileOptions(exact_scope=False, verb_scope=True)
+
+        fallback = _compile_fallback_query(conv, query, options)
+        assert fallback is not None
+        when = fallback[0].select_expressions[0].when
+        assert when is not None and when.scope_defining_terms is not None
+        prop_terms = [
+            t
+            for t in when.scope_defining_terms.terms
+            if isinstance(t, PropertySearchTerm)
+        ]
+        assert any(
+            t.property_name == "subject" and t.property_value.term.text == "Alice"
+            for t in prop_terms
+        )
+        assert not any(t.property_name == "verb" for t in prop_terms)
+
+    def test_compile_when_applies_language_search_filter(self) -> None:
+        lang_filter = LanguageSearchFilter(
+            knowledgeType="entity",
+            threadDescription="intro",
+            tags=["pod"],
+        )
+        compiler = make_compiler(lang_filter=lang_filter)
+        when = compiler.compile_when(make_filter(search_terms=["foo"]))
+        assert when is not None
+        assert when.knowledge_type == "entity"
+        assert when.thread_description == "intro"
+        assert when.tags == ["pod"]
+
+    def test_empty_or_unsearchable_filters_fall_back_to_topic_wildcard(self) -> None:
+        compiler = make_compiler()
+        for f in (
+            make_filter(search_terms=[]),
+            make_filter(entities=[make_entity("*")]),
+            make_filter(entities=[make_entity("thing")]),
+        ):
+            group = compiler.compile_term_group(f)
+            assert len(group.terms) == 1
+            term = group.terms[0]
+            assert isinstance(term, PropertySearchTerm)
+            assert term.property_name == "topic"
+            assert term.property_value.term.text == "*"
