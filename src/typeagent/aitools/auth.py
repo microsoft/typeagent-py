@@ -5,8 +5,8 @@
 from dataclasses import dataclass
 import time
 
-from azure.identity import DefaultAzureCredential
 from azure.core.credentials import AccessToken
+from azure.identity import DefaultAzureCredential
 
 
 @dataclass
