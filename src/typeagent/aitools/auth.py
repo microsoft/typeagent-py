@@ -4,17 +4,9 @@
 
 from dataclasses import dataclass
 import time
-from typing import Protocol
 
 from azure.identity import DefaultAzureCredential
-
-
-class IAccessToken(Protocol):
-    @property
-    def token(self) -> str: ...
-    @property
-    def expires_on(self) -> int:  # Posix timestamp
-        ...
+from azure.core.credentials import AccessToken
 
 
 @dataclass
@@ -25,7 +17,7 @@ class AzureTokenProvider:
         self.credential = (
             DefaultAzureCredential()  # CodeQL [SM05139] This is run manually by the user on a development machine.
         )
-        self.access_token: IAccessToken | None = None
+        self.access_token: AccessToken | None = None
 
     def get_token(self) -> str:
         if self.needs_refresh():
